@@ -3,7 +3,6 @@ package api
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"github.com/chordpli/tmula/server/internal/domain"
+	"github.com/chordpli/tmula/server/internal/web"
 )
 
 // shareEntry maps an opaque token to a run, with an optional expiry.
@@ -69,29 +69,6 @@ func (r *shareRegistry) getAndExpire(token string) (entry shareEntry, ok bool, e
 	return entry, ok, expired
 }
 
-// enforceCap bounds the registry to cap under the lock. Exposed for callers
-// (and tests) that register entries and then enforce a cap as a separate step.
-func (r *shareRegistry) enforceCap(cap int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.enforceCapLocked(cap)
-}
-
-// has reports whether a token is present (without mutating expiry).
-func (r *shareRegistry) has(token string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	_, ok := r.m[token]
-	return ok
-}
-
-// len returns the number of retained tokens.
-func (r *shareRegistry) len() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.m)
-}
-
 // registerLocked records a share token and its insertion order. The caller must
 // hold r.mu.
 func (r *shareRegistry) registerLocked(token string, entry shareEntry) {
@@ -147,13 +124,6 @@ func (r *shareRegistry) enforceCapLocked(cap int) {
 	r.order = kept
 }
 
-// publicKillReason replaces a run's internal KillReason on the shared (PII-masked)
-// report path. A failed run's KillReason is the raw error text, which can carry
-// control-plane internals (e.g. a worker address like dial worker "10.0.0.5:7000").
-// A share-token viewer is untrusted, so they see only this generic string; the
-// operator report keeps the full detail.
-const publicKillReason = "run did not complete"
-
 // createShare issues an opaque, read-only share token for a run's report. An
 // optional ?ttl=<seconds> sets an expiry. This is the operator action behind
 // AD-013: viewers get a token, nothing else.
@@ -187,7 +157,7 @@ func (s *Server) createShare(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]string{
 		"token": token,
 		"url":   "/reports/shared/" + token,
-		"scope": string(domain.RoleViewer),
+		"scope": "viewer",
 	})
 }
 
@@ -212,24 +182,25 @@ func (s *Server) getSharedReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// reportFor returns a fresh Report whose Run is a value copy, so scrubbing the
-	// KillReason here cannot affect the operator report. The field-name masker does
-	// not redact killReason, and its raw text can expose control-plane internals
-	// (worker addresses, internal errors), so replace it with a generic public
-	// string before masking and serving to the untrusted share-token viewer.
-	if rep.Run.KillReason != "" {
-		rep.Run.KillReason = publicKillReason
-	}
+	writeJSON(w, http.StatusOK, public(rep))
+}
 
-	data, err := json.Marshal(rep)
+// getReportHTML serves a result as one file that shows itself, for a chat, a ticket or
+// an archive. Files get around, so it says no more than a shared link does.
+func (s *Server) getReportHTML(w http.ResponseWriter, r *http.Request) {
+	id := domain.ID(r.PathValue("id"))
+	rep, ok := s.reportFor(id)
+	if !ok {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("run %q not found", id))
+		return
+	}
+	page, err := web.SavedPage(public(rep))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	masked := s.masker.MaskJSON(data)
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(masked)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(page)
 }
 
 func newToken() (string, error) {

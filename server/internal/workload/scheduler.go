@@ -2,11 +2,9 @@ package workload
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"math/rand"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,12 +15,11 @@ import (
 	"github.com/chordpli/tmula/server/internal/obs"
 )
 
-// WireAuthFunc seeds one arrival's login credential: given the arrival's
-// zero-based index it returns a live credential holder (the seam the runner reads
-// the token from per step) and a refresh closure (re-acquires that index's token
-// on a mid-run 401). The orchestrator builds it over a LoginProvider, binding the
-// index arithmetic so the scheduler never re-derives one.
-type WireAuthFunc func(ctx context.Context, userIndex int) (load.CredentialHolder, load.RefreshFunc, error)
+// WireAuthFunc signs a visitor in with an account, counted from 0. It returns a live
+// credential holder (the seam the runner reads the token from per step) and a refresh
+// closure (re-acquires that account's token on a mid-run 401). The orchestrator builds
+// it over a LoginProvider, which knows the accounts by the same numbers.
+type WireAuthFunc func(ctx context.Context, account int) (load.CredentialHolder, load.RefreshFunc, error)
 
 // Options configures one open-model run.
 type Options struct {
@@ -39,25 +36,23 @@ type Options struct {
 	// arrivals of (conceptually) the same principal; the per-session index is
 	// appended to the ID so observations remain distinguishable.
 	User load.VirtualUser
-	// Auth, when non-nil, supplies a credential per session keyed by the session's
-	// global arrival index, so each open-model arrival authenticates as a distinct
+	// Auth, when non-nil, supplies a credential per session keyed by the number of its
+	// account, see SignIn, so each open-model arrival authenticates as a distinct
 	// principal (a pool wraps around its entries). Nil leaves every session
 	// unauthenticated (the User's credential as-is), exactly as before.
 	Auth auth.Provider
 	// WireAuth, when non-nil, is the login (CredLogin) seam: instead of a static
 	// per-arrival credential it seeds each arrival a live credential holder plus a
-	// refresh closure keyed by the arrival index, so a mid-run 401 re-acquires that
+	// refresh closure keyed by the number of its account, so a mid-run 401 re-acquires that
 	// session's token. It is mutually exclusive with Auth — a login run sets this,
 	// a static/pool run sets Auth. Nil keeps the historical (static or no) auth.
 	WireAuth WireAuthFunc
+	// Taken is how many accounts earlier visitors of the run have come with. The first
+	// arrival gets the next one.
+	Taken int
 	// Seed makes both the arrival process and per-session graph traversal
 	// reproducible: the sampler and the i-th session derive their RNG from it.
 	Seed int64
-	// RunID labels the findings produced from this run.
-	RunID domain.ID
-	// Classify tunes how observations become findings. It mirrors the closed
-	// path's configuration so findings are comparable across models.
-	Classify obs.ClassifyConfig
 	// Collector, when non-nil, is the sink every request is recorded into, so a
 	// caller (the control plane) can snapshot live stats while the run is still
 	// in flight. When nil the scheduler uses a private collector and the stats
@@ -69,14 +64,32 @@ type Options struct {
 	// that segment's start node, step bound and think-time overrides. Empty means
 	// one homogeneous persona using the Start/MaxSteps/Model.ThinkTime above.
 	Segments []domain.Segment
+	// Aggregator, when non-nil, receives every observation, so the caller can
+	// study the individual requests afterwards (which step gave way first, at what
+	// load).
+	Aggregator *obs.Aggregator
+	// Phase labels every observation of this run; see obs.RequestObservation.
+	Phase string
+	// Visitors, when non-nil, always holds how many visits are open right now, for
+	// a live view.
+	Visitors *atomic.Int64
+	// Stop, when closed, ends the arrivals early while the visits in progress
+	// finish. It is how a run stops climbing once the target has clearly broken.
+	Stop <-chan struct{}
+	// Linger, when non-nil, is asked before every arrival that would come after the end of
+	// the run. They go on coming for as long as it says so.
+	Linger func() bool
+	// Drain bounds how long visits may continue after the last arrival. Think
+	// times learned from real people can keep a visit going for minutes after the
+	// window closed; past the limit each visitor leaves after the request in
+	// flight. 0 waits for every visit to finish.
+	Drain time.Duration
 }
 
 // Result is the aggregated outcome of an open-model run.
 type Result struct {
 	// Stats is the client-side latency/error aggregate over every request issued.
 	Stats obs.Stats
-	// Findings are classified identically to the closed path (same categories).
-	Findings []domain.Finding
 	// Launched is the number of sessions that were admitted and run.
 	Launched int
 	// Dropped is the number of arrivals shed by back-pressure (the cap was full).
@@ -86,7 +99,8 @@ type Result struct {
 	// either the graph references an unknown API template (deterministic, so it fails
 	// every session and Run returns an error rather than reporting a healthy empty run),
 	// or the session's credential could not be acquired (per-index, so SOME sessions can
-	// fail while others authenticate and run). In the latter case Total > 0 and the run
+	// fail while others authenticate and run) for a reason other than the target turning
+	// the visitor away, which the numbers show. In the latter case Total > 0 and the run
 	// still completes: the OPEN model SKIPS a session it cannot authenticate and keeps
 	// going, unlike the CLOSED model which aborts the whole run on the first auth-setup
 	// failure. The orchestrator surfaces a non-zero SetupErrors as a run note (and, past a
@@ -159,11 +173,28 @@ func (s *Scheduler) Run(ctx context.Context, opts Options) (Result, error) {
 	if collector == nil {
 		collector = obs.NewCollector()
 	}
-	agg := obs.NewAggregator()
 
+	// arrive governs only the arrivals: Stop ends it without touching the visits
+	// already under way, which keep running under ctx.
+	arrive, stopArriving := context.WithCancel(ctx)
+	defer stopArriving()
+	if opts.Stop != nil {
+		go func() {
+			select {
+			case <-opts.Stop:
+				stopArriving()
+			case <-arrive.Done():
+			}
+		}()
+	}
+	leave := make(chan struct{})
+
+	live := opts.Visitors // sessions currently running (back-pressure gauge)
+	if live == nil {
+		live = new(atomic.Int64)
+	}
 	var (
 		wg       sync.WaitGroup
-		live     int64 // sessions currently running (back-pressure gauge)
 		launched int64
 		dropped  int64
 		setupErr int64 // sessions that failed to start (unknown template, etc.)
@@ -177,14 +208,15 @@ func (s *Scheduler) Run(ctx context.Context, opts Options) (Result, error) {
 	)
 	capLimit := opts.Model.MaxConcurrency // 0 means uncapped
 
-	// ctx governs both the arrival window and the launched sessions, so a kill
-	// switch stops sampling and unwinds in-flight work through the same signal.
+	// ctx governs the launched sessions and, through arrive, the arrival window, so
+	// a kill switch stops sampling and unwinds in-flight work by the same signal.
 	rng := rand.New(rand.NewSource(opts.Seed))
 	start := s.clock.Now()
+	due := start // when the next candidate comes
 	var idx int64
 
 	for {
-		if ctx.Err() != nil {
+		if arrive.Err() != nil {
 			break
 		}
 		// Thinning (Lewis–Shedler): advance by an exponential gap drawn at the
@@ -192,12 +224,16 @@ func (s *Scheduler) Run(ctx context.Context, opts Options) (Result, error) {
 		// probability rate(t)/λmax. The kept arrivals form a Poisson process whose
 		// instantaneous intensity is exactly rate(t) — organic, not clockwork, and
 		// faithful to ramps/spikes without a fixed tick.
-		gap := expGap(rng, lambdaMax)
-		if !s.clock.Sleep(ctx, gap) {
-			break // ctx cancelled during the inter-arrival wait
+		//
+		// Every arrival is timed from the start of the run, not from the one before it.
+		// On a busy computer each wait ends a little late, and added up that once made a
+		// climb of 40 s end 17 s late, with half the visitors it was meant to have.
+		due = due.Add(expGap(rng, lambdaMax))
+		if !s.clock.Sleep(arrive, due.Sub(s.clock.Now())) {
+			break // stopped during the inter-arrival wait
 		}
-		elapsed := s.clock.Now().Sub(start)
-		if elapsed >= duration {
+		elapsed := due.Sub(start)
+		if elapsed >= duration && (opts.Linger == nil || !opts.Linger()) {
 			break // arrival window closed
 		}
 		r := rate(elapsed)
@@ -211,12 +247,12 @@ func (s *Scheduler) Run(ctx context.Context, opts Options) (Result, error) {
 		// Back-pressure: never exceed the cap. When full, the arrival is dropped
 		// and counted so the shortfall is observable, rather than queued (queuing
 		// would silently distort the offered load).
-		if capLimit > 0 && atomic.LoadInt64(&live) >= int64(capLimit) {
+		if capLimit > 0 && live.Load() >= int64(capLimit) {
 			atomic.AddInt64(&dropped, 1)
 			continue
 		}
 
-		atomic.AddInt64(&live, 1)
+		live.Add(1)
 		atomic.AddInt64(&launched, 1)
 		// arrival is this session's global 1-based index. It seeds the session
 		// (so traversal stays reproducible) and, when an auth provider is set,
@@ -247,61 +283,56 @@ func (s *Scheduler) Run(ctx context.Context, opts Options) (Result, error) {
 		}
 		user := opts.User
 		user.ID = sessionUserID(opts.User.ID, segName, sessionSeed)
-		// Per-session credential: key it by the arrival index so each session
-		// authenticates as a distinct principal (a pool wraps around its entries).
-		// A failed acquire is treated as a setup error — the same all-or-nothing
-		// signal an unknown template raises — rather than silently running
-		// unauthenticated. The pool provider's Acquire is pure, so this stays
-		// deterministic. Use the zero index for the wrap math (arrival is 1-based).
-		if opts.Auth != nil {
-			cred, err := opts.Auth.Acquire(ctx, int(arrival-1))
-			if err != nil {
-				atomic.AddInt64(&setupErr, 1)
-				setupOnce.Do(func() { firstSetupErr = err })
-				atomic.AddInt64(&live, -1)
-				continue
-			}
-			user.Cred = cred
-		}
-		// Login seam: seed a live holder + refresh keyed by the same zero-based
-		// arrival index the static path keys credentials by (arrival-1), so a refresh
-		// re-mints the SAME principal's token. A failed mint is a setup error, the
-		// same all-or-nothing signal Auth.Acquire raises.
-		if opts.WireAuth != nil {
-			holder, refresh, err := opts.WireAuth(ctx, int(arrival-1))
-			if err != nil {
-				atomic.AddInt64(&setupErr, 1)
-				setupOnce.Do(func() { firstSetupErr = err })
-				atomic.AddInt64(&live, -1)
-				continue
-			}
-			user.Holder = holder
-			user.Refresh = refresh
-		}
-
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer atomic.AddInt64(&live, -1)
-			results, err := s.runner.RunSession(ctx, opts.Graph, startNode, maxSteps, user, sessionSeed, think)
+			defer live.Add(-1)
+			saw := func(sr load.StepResult) {
+				o := Observe(sr, segName, opts.Phase, opts.Seed, s.clock.Now())
+				collector.Record(o.StatusCode, o.LatencyMs, o.ErrorClass)
+				if opts.Aggregator != nil {
+					opts.Aggregator.Add(o)
+				}
+			}
+			// Signing in happens on the visitor's own time. Doing it in the arrival
+			// loop would let a slow login endpoint decide how fast visitors arrive.
+			in, err := opts.SignIn(ctx, s.runner, arrival, opts.Taken+int(arrival-1), &user, saw)
+			if in {
+				err = s.runner.Walk(ctx, load.Session{
+					Graph: opts.Graph, Start: startNode, MaxSteps: maxSteps,
+					User: user, Seed: sessionSeed, Think: think, Leave: leave,
+				}, saw)
+			}
 			if err != nil {
-				// The session could not start (e.g. the graph references an unknown
-				// API template). Setup is deterministic, so this fails every session
-				// identically; count it and keep the first error so Run can fail
-				// loudly instead of reporting an empty run as healthy.
+				// The session could not start: its credential could not be acquired, or
+				// the graph references an unknown API template. Setup problems of the
+				// second kind are deterministic and fail every session identically, so
+				// keep the first error for Run to fail loudly instead of reporting an
+				// empty run as healthy.
 				atomic.AddInt64(&setupErr, 1)
 				setupOnce.Do(func() { firstSetupErr = err })
-				return
 			}
-			record(collector, agg, results, segName, opts.Seed, s.clock.Now)
 		}()
 	}
 
-	wg.Wait()
+	finished := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(finished)
+	}()
+	if opts.Drain > 0 {
+		t := time.NewTimer(opts.Drain)
+		select {
+		case <-finished:
+		case <-t.C:
+			close(leave)
+		}
+		t.Stop()
+	}
+	<-finished
 
 	res := Result{
 		Stats:           collector.Snapshot(),
-		Findings:        agg.Classify(opts.RunID, opts.Classify),
 		Launched:        int(atomic.LoadInt64(&launched)),
 		Dropped:         int(atomic.LoadInt64(&dropped)),
 		SetupErrors:     int(atomic.LoadInt64(&setupErr)),
@@ -314,6 +345,34 @@ func (s *Scheduler) Run(ctx context.Context, opts Options) (Result, error) {
 		return res, fmt.Errorf("workload: every launched session failed to start: %w", firstSetupErr)
 	}
 	return res, nil
+}
+
+// SignIn gives a visitor the account of that number, counted from 0. Each arrival has one of
+// its own, unless there are fewer accounts than visitors: then they begin again with the
+// first. A refresh gets a new token for the same account. SignIn is exported so that whoever
+// walks a visit again signs in exactly as the visitor did.
+//
+// The requests it takes go to saw like those of the journey, which runner is about to
+// play. in is false when the visitor did not get in. err says why, unless the target
+// turned the visitor away, which is a result like any other and went to saw, or the run
+// was stopped meanwhile.
+func (opts Options) SignIn(ctx context.Context, runner *load.Runner, arrival int64, account int, user *load.VirtualUser, saw func(load.StepResult)) (in bool, err error) {
+	turnedAway := false
+	ctx = runner.SigningIn(ctx, user.ID, func(sr load.StepResult) {
+		sr.Seed = opts.Seed + arrival
+		turnedAway = sr.Failed()
+		saw(sr)
+	})
+	if opts.Auth != nil {
+		user.Cred, err = opts.Auth.Acquire(ctx, account)
+	}
+	if err == nil && opts.WireAuth != nil {
+		user.Holder, user.Refresh, err = opts.WireAuth(ctx, account)
+	}
+	if err != nil && (turnedAway || ctx.Err() != nil) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // expGap returns an exponential inter-arrival gap for rate lambda (per second),
@@ -348,60 +407,25 @@ func thinkFunc(tt domain.ThinkTime, sessionSeed int64) load.ThinkFunc {
 	}
 }
 
-// record feeds one session's step results into the shared collector and finding
-// aggregator using the SAME mapping as the closed path (internal/api executeLocal):
-// status/latency/class into the collector, and a RequestObservation keyed by the
-// visited node id into the aggregator. This is what makes the rate, contract and
-// mutation findings match across the open and closed models. Each observation is
-// stamped via now() at the moment it is recorded, so availability now depends on
-// per-request timestamp order (stable on ties), consistent with the closed path,
-// rather than the order sessions happen to complete under concurrency.
-//
-// Each observation also carries the session's evidence context: its id, the
-// persona it was drawn from, the reproduce coordinates (the seed the runner
-// stamped on the result, and its offset from runSeed — the arrival number,
-// since open sessions are seeded runSeed+arrival), and the failure path the
-// runner attached to failed steps.
-func record(collector *obs.Collector, agg *obs.Aggregator, results []load.StepResult, persona string, runSeed int64, now func() time.Time) {
-	for _, sr := range results {
-		cls := errorClass(sr)
-		collector.Record(sr.Resp.StatusCode, sr.Resp.LatencyMs, cls)
-		agg.Add(obs.RequestObservation{
-			APIID:      sr.NodeID,
-			StatusCode: sr.Resp.StatusCode,
-			LatencyMs:  sr.Resp.LatencyMs,
-			ErrorClass: cls,
-			TS:         now(),
-			SessionID:  sr.UserID,
-			Seed:       sr.Seed,
-			UserIndex:  sr.Seed - runSeed,
-			Persona:    persona,
-			Path:       sr.Path,
-		})
+// Observe turns one step result into the observation the analysis works on. Every
+// path in this process that records traffic goes through it, so a replayed visit and
+// the original are described in the same terms.
+func Observe(sr load.StepResult, persona, phase string, runSeed int64, at time.Time) obs.RequestObservation {
+	return obs.RequestObservation{
+		APIID:      sr.NodeID,
+		StatusCode: sr.Resp.StatusCode,
+		LatencyMs:  sr.Resp.LatencyMs,
+		ErrorClass: sr.Class(),
+		TS:         at,
+		SessionID:  sr.UserID,
+		UserIndex:  sr.Seed - runSeed,
+		Persona:    persona,
+		Phase:      phase,
+		URL:        sr.URL,
+		Sent:       sr.Sent,
+		Answer:     sr.Answer(),
+		More:       sr.Resp.More,
 	}
-}
-
-// errorClass maps a step result to the error class obs expects: empty for
-// success, obs.TimeoutClass when the transport deadline elapsed (or the run was
-// cancelled mid-request), and a generic "transport" class for any other send
-// failure — the same classification the closed runner paths use.
-func errorClass(sr load.StepResult) string {
-	// A class the runtime stamped (e.g. obs.ErrorClassAuthRefresh on an
-	// exhausted-refresh 401) wins, so the open path excuses the same auth churn the
-	// closed path does. An exhausted-refresh 401 carries no Err, so this is the only
-	// place its class survives.
-	if sr.ErrorClass != "" {
-		return sr.ErrorClass
-	}
-	if sr.Err == nil {
-		return ""
-	}
-	if errors.Is(sr.Err, context.DeadlineExceeded) ||
-		errors.Is(sr.Err, context.Canceled) ||
-		errors.Is(sr.Err, os.ErrDeadlineExceeded) {
-		return obs.TimeoutClass
-	}
-	return "transport"
 }
 
 // sessionUserID derives a stable, unique id for one arrival from the base user

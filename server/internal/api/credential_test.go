@@ -104,7 +104,7 @@ func runInProcess(t *testing.T, spec RunSpec, timeout time.Duration) Report {
 	}
 	deadline := time.Now().Add(timeout)
 	for {
-		rep, ok := srv.Report(runID)
+		rep, ok := srv.reportFor(runID)
 		if !ok {
 			t.Fatalf("run %s not found", runID)
 		}

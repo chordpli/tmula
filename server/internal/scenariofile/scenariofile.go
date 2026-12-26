@@ -15,25 +15,22 @@
 //	    body: '{"total":42}'
 //	    dependsOn: cart
 //
-// and Expand fills in the rest with sensible defaults. The file is YAML or JSON;
-// sigs.k8s.io/yaml parses both and honors the json struct tags, so field names
-// match the rest of the codebase.
+// and Expand fills in the rest with sensible defaults. The file is YAML or JSON. Its keys
+// are the json tags of the structs, so field names match the rest of the codebase.
 package scenariofile
 
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
-
-	"sigs.k8s.io/yaml"
+	"unicode"
 
 	"github.com/chordpli/tmula/server/internal/auth"
 	"github.com/chordpli/tmula/server/internal/domain"
 	"github.com/chordpli/tmula/server/internal/load"
-	"github.com/chordpli/tmula/server/internal/obs"
 	"github.com/chordpli/tmula/server/internal/runspec"
 	"github.com/chordpli/tmula/server/internal/scenario"
 )
@@ -61,8 +58,8 @@ type Scenario struct {
 	// Start is the node every session begins at. Required with Graph; with a
 	// linear Flow it defaults to the first step.
 	Start string `json:"start,omitempty"`
-	// Users is the closed-model virtual-user count (default 20). Ignored when
-	// Open is set, since the open model generates its own sessions.
+	// Users is how many visitors come at once (default 20). Open and Probe have
+	// visitors of their own, so it cannot stand next to them.
 	Users int `json:"users,omitempty"`
 	// MaxSteps bounds each session's walk length (default: the flow length).
 	MaxSteps int `json:"maxSteps,omitempty"`
@@ -74,6 +71,14 @@ type Scenario struct {
 	// weights. Dependency edges are never violated. Default 0: every user
 	// follows the happy path, exactly as before.
 	DeviationRate float64 `json:"deviationRate,omitempty"`
+	// Probe, when set, answers "what breaks first, and is it load or a bug?": one
+	// visitor alone, then a climbing crowd, then the visits that went wrong again,
+	// alone. An empty block takes every default. With Open as well, that workload
+	// is the crowd; otherwise the climb is derived from probe.peakRps.
+	Probe *domain.Probe `json:"probe,omitempty"`
+	// Skip lists steps to leave out. Visitors who would have gone through one go
+	// straight on to where it led them.
+	Skip []domain.ID `json:"skip,omitempty"`
 	// Open, when set, switches the run to the open (arrival-rate) model.
 	Open *Open `json:"open,omitempty"`
 	// Segments is an optional persona mix (open model only).
@@ -82,26 +87,27 @@ type Scenario struct {
 	// (open) is assigned a credential by index so the simulated traffic carries
 	// real auth material. Omit it to run unauthenticated (the default).
 	Auth *Auth `json:"auth,omitempty"`
-	// SuggestedSignup is a signup-authoring block the importer derives from a
-	// register/signup operation, offered to the UI as a "create test accounts"
-	// suggestion that is INDEPENDENT of Auth (Auth may be a login while a signup is
-	// suggested separately). Expand maps it onto the spec's SuggestedSignup
-	// (a domain.SignupFlow) without making it the run's auth. It carries no secret —
-	// the token is captured from the live signup response. Omit it for no suggestion.
-	SuggestedSignup *AuthSignup `json:"suggestedSignup,omitempty"`
 	// AuthAdvisories are import-time hints about the document's auth the importer
 	// could not act on (managed-IdP mint footgun, openIdConnect discovery pointer).
 	// Expand carries them onto the spec verbatim; the run path never reads them.
 	AuthAdvisories []domain.AuthAdvisory `json:"authAdvisories,omitempty"`
+	// Sites are what a log or a recording has requests for, if that is more than one site:
+	// first the one whose journey this is, then the others. It is for whoever imported the
+	// file, and is no part of it.
+	Sites []Site `json:"-"`
 	// Metrics, when set, correlates the run with server-side Prometheus series:
 	// each named query is fetched over the run's window and shown in the report
 	// beside the client-side stats. The Prometheus host must be allowlisted.
 	Metrics *Metrics `json:"metrics,omitempty"`
-	// Findings, when set, tunes the thresholds that classify the run's
-	// observations into findings: errorRate (0..1], p95LatencyMs (the gate is
-	// disabled when omitted) and availabilityStreak (consecutive failures on
-	// one API). Omit the block — or any field — to keep the defaults.
-	Findings *obs.FindingConfig `json:"findings,omitempty"`
+	// Limits, when set, are what the run may not exceed: errorRate (a share, 0..1) and
+	// p95LatencyMs. Nothing is a limit unless it is set.
+	Limits *domain.Limits `json:"limits,omitempty"`
+}
+
+// Site is a host, and how many requests went there.
+type Site struct {
+	Name     string
+	Requests int
 }
 
 // Metrics is the compact server-metrics block: a Prometheus base URL and the
@@ -339,7 +345,8 @@ type AuthSource struct {
 	// exclusive with File.
 	Env string `json:"env,omitempty"`
 	// Format is the body encoding: csv (subject,token header), jsonl
-	// ({subject,token} per line) or tokens (one secret per line).
+	// ({subject,token} per line) or tokens (one secret per line). Without it, see
+	// Auth.sourceFormat.
 	Format string `json:"format,omitempty"`
 	// MaxBytes, when positive, overrides the default byte cap on the referenced
 	// file (the cap itself always stands — an override moves it, never disables
@@ -390,8 +397,8 @@ type Step struct {
 	// Request is the shorthand "METHOD /path" the step calls, e.g. "GET /browse".
 	// An empty Request makes the step a pure state node (no request).
 	Request string `json:"request,omitempty"`
-	// Body is the request payload template (sent as the template's payload).
-	Body string `json:"body,omitempty"`
+	// Body is what the request sends: a text, or keys and values for a JSON body.
+	Body Payload `json:"body,omitempty"`
 	// Headers are static request headers for this step.
 	Headers map[string]string `json:"headers,omitempty"`
 	// Extract maps response JSON paths onto session variables for later steps.
@@ -399,8 +406,9 @@ type Step struct {
 	// DependsOn is the id of an earlier step this one requires. The edge into
 	// this step is marked as a dependency, so it is never skipped on deviation.
 	DependsOn string `json:"dependsOn,omitempty"`
-	// Weight is the probability of taking the edge to the next step (default 1).
-	Weight float64 `json:"weight,omitempty"`
+	// Weight is the share of visitors who go on to the next step. The others leave.
+	// Without it everybody goes on; with 0 nobody does.
+	Weight *float64 `json:"weight,omitempty"`
 }
 
 // Open parameterizes the open (arrival-rate) workload. ForSeconds is required;
@@ -416,20 +424,6 @@ type Open struct {
 	ThinkMs        []int   `json:"thinkMs,omitempty"` // [min, max]
 	MaxConcurrency int     `json:"maxConcurrency,omitempty"`
 }
-
-// Parse decodes a scenario document (YAML or JSON — sigs.k8s.io/yaml handles
-// both) into a Scenario. It does not expand or fully validate; call Expand.
-func Parse(data []byte) (Scenario, error) {
-	var s Scenario
-	if err := yaml.Unmarshal(data, &s); err != nil {
-		return Scenario{}, fmt.Errorf("scenariofile: parse: %w", err)
-	}
-	return s, nil
-}
-
-// defaultRateCap is applied when the scenario does not constrain the target; it
-// is generous enough not to throttle most local runs while still being a cap.
-var defaultRateCap = domain.RateCap{MaxRPS: 10000, MaxConcurrency: 1000}
 
 // Expand turns a Scenario into a complete runspec.RunSpec, filling every field the
 // control plane needs with defaults derived from the flow. It returns an error
@@ -481,13 +475,16 @@ func expandFrom(s Scenario, dir string, keepSourceRef, gatePlaceholders bool) (r
 	if strings.TrimSpace(s.Target) == "" {
 		return runspec.RunSpec{}, fmt.Errorf("scenariofile: target is required")
 	}
+	target, err := domain.ParseTarget(s.Target)
+	if err != nil {
+		return runspec.RunSpec{}, fmt.Errorf("scenariofile: target: %w", err)
+	}
 
 	var (
 		graph     domain.ScenarioGraph
 		templates map[domain.ID]domain.APITemplate
 		start     string
 		defSteps  int
-		err       error
 	)
 	switch {
 	case s.Graph != nil:
@@ -528,11 +525,7 @@ func expandFrom(s Scenario, dir string, keepSourceRef, gatePlaceholders bool) (r
 
 	allow := s.Allow
 	if len(allow) == 0 {
-		host, err := hostOf(s.Target)
-		if err != nil {
-			return runspec.RunSpec{}, err
-		}
-		allow = []string{host}
+		allow = []string{target.Hostname()}
 	}
 
 	// Reject a malformed deviation rate here with a scenariofile-prefixed message
@@ -541,10 +534,18 @@ func expandFrom(s Scenario, dir string, keepSourceRef, gatePlaceholders bool) (r
 		return runspec.RunSpec{}, fmt.Errorf("scenariofile: deviationRate %v out of range [0,1]", s.DeviationRate)
 	}
 
-	// Same early rejection for the findings block: a threshold the classifier
-	// could never apply fails here with a scenariofile-prefixed message.
-	if err := s.Findings.Validate(); err != nil {
+	if err := s.Limits.Validate(); err != nil {
 		return runspec.RunSpec{}, fmt.Errorf("scenariofile: %w", err)
+	}
+	if s.Users > 0 && s.Open != nil {
+		return runspec.RunSpec{}, domain.Tell(
+			"users sends everybody at once, open lets them arrive one after the other. Keep one of the two",
+			"users는 모두를 한꺼번에 보내고 open은 차례로 도착하게 해요. 둘 중 하나만 남기세요")
+	}
+	if s.Users > 0 && s.Probe != nil {
+		return runspec.RunSpec{}, domain.Tell(
+			"users sends everybody at once, probe lets the crowd grow. Keep one of the two",
+			"users는 모두를 한꺼번에 보내고 probe는 사람을 점점 늘려요. 둘 중 하나만 남기세요")
 	}
 
 	seed := s.Seed
@@ -562,31 +563,33 @@ func expandFrom(s Scenario, dir string, keepSourceRef, gatePlaceholders bool) (r
 			Params: domain.ExperimentParams{DeviationRate: s.DeviationRate, AuthStrategy: domain.CredPool},
 		},
 		TargetEnv: domain.TargetEnv{
-			BaseURL: s.Target, Allowlist: allow, RateCap: defaultRateCap, EnvClass: domain.EnvDev,
+			BaseURL: target.String(), Allowlist: allow, EnvClass: domain.EnvDev,
 		},
 		Graph:     graph,
 		Templates: templates,
 		Start:     domain.ID(start),
 		MaxSteps:  maxSteps,
 		Seed:      seed,
-		// Findings passes through untouched (nil keeps the classifier defaults);
-		// the run path resolves it into the ClassifyConfig at execution time.
-		Findings: s.Findings,
+		Limits:    s.Limits,
+		Probe:     s.Probe,
+		Skip:      s.Skip,
 	}
 
-	if s.Open != nil {
-		model, err := buildWorkload(*s.Open)
-		if err != nil {
-			return runspec.RunSpec{}, err
+	if s.Open != nil || s.Probe != nil {
+		if s.Open != nil {
+			model, err := buildWorkload(*s.Open)
+			if err != nil {
+				return runspec.RunSpec{}, err
+			}
+			spec.Workload = &model
 		}
-		spec.Workload = &model
 		spec.Segments = s.Segments
 		// The open model generates its own sessions; a single identity suffices.
 		spec.Users = []load.VirtualUser{{ID: "u0"}}
 		spec.Experiment.Params.VirtualUserCount = 1
 	} else {
 		if len(s.Segments) > 0 {
-			return runspec.RunSpec{}, fmt.Errorf("scenariofile: segments require an open workload")
+			return runspec.RunSpec{}, fmt.Errorf("scenariofile: segments require an open workload or a probe")
 		}
 		n := s.Users
 		if n <= 0 {
@@ -604,18 +607,6 @@ func expandFrom(s Scenario, dir string, keepSourceRef, gatePlaceholders bool) (r
 		spec.CredentialPool = &pool
 		spec.LoginFlow = loginFlow
 		spec.Experiment.Params.AuthStrategy = pool.Strategy
-	}
-
-	// The suggested signup is advisory (a "create test accounts" offer), independent
-	// of the primary auth above: it rides the spec untouched by the run path. Build
-	// it with the SAME helper the bootstrap-signup strategy uses so the two agree on
-	// the domain shape.
-	if s.SuggestedSignup != nil {
-		flow, err := buildSignupFlow(s.SuggestedSignup)
-		if err != nil {
-			return runspec.RunSpec{}, err
-		}
-		spec.SuggestedSignup = flow
 	}
 
 	// Auth advisories are advisory-only import hints; carry them verbatim so the
@@ -661,8 +652,31 @@ func expandGraphFirst(s Scenario) (domain.ScenarioGraph, map[domain.ID]domain.AP
 			return domain.ScenarioGraph{}, nil, "", fmt.Errorf("scenariofile: node %q references unknown template %q", n.ID, n.APITemplateID)
 		}
 	}
-	return *s.Graph, templates, s.Start, nil
+	ways, open := make(map[domain.ID]bool), make(map[domain.ID]bool)
+	for _, e := range s.Graph.Edges {
+		if !e.Dependency {
+			ways[e.From], open[e.From] = true, open[e.From] || e.Weight > 0
+		}
+	}
+	for _, n := range s.Graph.Nodes {
+		if ways[n.ID] && !open[n.ID] {
+			return domain.ScenarioGraph{}, nil, "", domain.Tell(
+				fmt.Sprintf("none of the edges from %q has a weight, so nobody would go on from there. Give each one its share, like weight: 1", n.ID),
+				fmt.Sprintf("%q에서 나가는 edge에 weight가 하나도 없어서 아무도 다음 단계로 가지 않아요. weight: 1처럼 몫을 적어 주세요", n.ID))
+		}
+	}
+	g := *s.Graph
+	if g.ID == "" {
+		g.ID = journeyID
+	}
+	if g.Edges == nil {
+		g.Edges = []domain.Edge{} // null is no list to whoever reads the spec as JSON
+	}
+	return g, templates, s.Start, nil
 }
+
+// journeyID is what a journey is called that has no name of its own.
+const journeyID = "scenario"
 
 // nodeExists reports whether the graph declares a node with the given id.
 func nodeExists(g domain.ScenarioGraph, id string) bool {
@@ -735,7 +749,7 @@ func firstReplaceMe(s string) string { return replaceMePlaceholderRE.FindString(
 // placeholder, returning the owning step id and the exact token found (or "","").
 func firstReplaceMeInSteps(steps []Step) (stepID, token string) {
 	for _, st := range steps {
-		if tok := firstReplaceMe(st.Body); tok != "" {
+		if tok := firstReplaceMe(string(st.Body)); tok != "" {
 			return st.ID, tok
 		}
 		for _, hv := range st.Headers {
@@ -920,7 +934,7 @@ func buildPoolCredentials(a Auth, dir string, keepSourceRef bool) (domain.Creden
 	if hasSource && keepSourceRef {
 		// Ship the reference unresolved (distributed engine path): validate its
 		// shape but do not read it — the engine's workers load it locally.
-		ref := domain.CredentialSourceRef{File: a.Source.File, Env: a.Source.Env, Format: a.Source.Format, MaxBytes: a.Source.MaxBytes}
+		ref := domain.CredentialSourceRef{File: a.Source.File, Env: a.Source.Env, Format: string(a.sourceFormat()), MaxBytes: a.Source.MaxBytes}
 		if err := ref.Validate(); err != nil {
 			return domain.CredentialPool{}, fmt.Errorf("scenariofile: %w", err)
 		}
@@ -963,7 +977,7 @@ func resolveAuthRows(a Auth, dir string) ([]domain.Credential, error) {
 		}
 		return entries, nil
 	}
-	src, err := credentialSourceFor(*a.Source, dir)
+	src, err := credentialSourceFor(*a.Source, a.sourceFormat(), dir)
 	if err != nil {
 		return nil, err
 	}
@@ -1123,12 +1137,8 @@ func buildBootstrapCredentials(a Auth) (domain.CredentialPool, error) {
 	}, nil
 }
 
-// buildSignupFlow translates a signup-authoring block (the bootstrap-signup
-// strategy's auth.signup, or the importer's standalone suggestion) into the
-// declarative domain.SignupFlow the orchestrator compiles: signup steps + a
-// capture mapping + an optional teardown journey. It carries no secret — the
-// token is captured at run time. Shared by the bootstrap strategy and the
-// advisory SuggestedSignup so the two agree on the domain shape.
+// buildSignupFlow turns auth.signup into what the server compiles: the steps of the
+// sign-up, which values make up the login, and the steps that delete the account again.
 func buildSignupFlow(sg *AuthSignup) (*domain.SignupFlow, error) {
 	steps, err := buildSignupSteps(sg.Flow)
 	if err != nil {
@@ -1165,32 +1175,44 @@ func buildSignupSteps(flow []Step) ([]domain.SignupStep, error) {
 		}
 		method, path, err := parseRequest(st.Request)
 		if err != nil {
-			return nil, fmt.Errorf("scenariofile: step %q: %w", st.ID, err)
+			return nil, inStep(st.ID, err)
+		}
+		if st.goOn() <= 0 {
+			return nil, fmt.Errorf("scenariofile: signup/teardown step %q has weight 0, so nobody would get past it; leave weight out", st.ID)
 		}
 		steps = append(steps, domain.SignupStep{
 			ID:        domain.ID(st.ID),
 			Method:    method,
 			Path:      path,
 			Headers:   st.Headers,
-			Body:      st.Body,
+			Body:      string(st.Body),
 			Extract:   st.Extract,
 			DependsOn: domain.ID(st.DependsOn),
-			Weight:    st.Weight,
+			Weight:    st.goOn(),
 		})
 	}
 	return steps, nil
+}
+
+// sourceFormat is how auth.source is written. Most have a token on every line; to log in it
+// takes a name as well.
+func (a Auth) sourceFormat() auth.Format {
+	usual := auth.Tokens
+	if a.Strategy == string(domain.CredLogin) {
+		usual = auth.CSV
+	}
+	return auth.FormatOf(auth.Format(a.Source.Format), a.Source.File, usual)
 }
 
 // credentialSourceFor builds the auth.CredentialSource an AuthSource block names.
 // A file source is rooted at dir (the scenario file's directory) so a relative
 // path resolves there and is confined to it; an empty dir falls back to the
 // process working directory.
-func credentialSourceFor(a AuthSource, dir string) (auth.CredentialSource, error) {
+func credentialSourceFor(a AuthSource, format auth.Format, dir string) (auth.CredentialSource, error) {
 	hasFile, hasEnv := a.File != "", a.Env != ""
 	if hasFile == hasEnv {
 		return nil, fmt.Errorf("scenariofile: auth.source needs exactly one of file or env")
 	}
-	format := auth.Format(a.Format)
 	if hasEnv {
 		return auth.EnvSource{Var: a.Env, Format: format}, nil
 	}
@@ -1204,21 +1226,28 @@ func credentialSourceFor(a AuthSource, dir string) (auth.CredentialSource, error
 // buildTemplates maps each request-bearing step to an API template keyed t_<id>.
 func buildTemplates(flow []Step) (map[domain.ID]domain.APITemplate, error) {
 	out := make(map[domain.ID]domain.APITemplate, len(flow))
-	for _, st := range flow {
+	for i, st := range flow {
+		if st.ID == "" {
+			en, ko := fmt.Sprintf("step %d", i+1), fmt.Sprintf("%d번째 단계", i+1)
+			if st.Request != "" {
+				en, ko = en+" ("+st.Request+")", ko+"("+st.Request+")"
+			}
+			return nil, domain.Tell(en+" has no id", ko+"에 id가 없어요")
+		}
 		if st.Request == "" {
 			continue // pure state node
 		}
 		method, path, err := parseRequest(st.Request)
 		if err != nil {
-			return nil, fmt.Errorf("scenariofile: step %q: %w", st.ID, err)
+			return nil, inStep(st.ID, err)
 		}
-		out[templateID(st.ID)] = domain.APITemplate{
-			ID:              templateID(st.ID),
+		out[TemplateID(st.ID)] = domain.APITemplate{
+			ID:              TemplateID(st.ID),
 			Protocol:        domain.ProtocolREST,
 			Method:          method,
 			Path:            path,
 			Headers:         st.Headers,
-			PayloadTemplate: st.Body,
+			PayloadTemplate: string(st.Body),
 			Extract:         st.Extract,
 		}
 	}
@@ -1232,33 +1261,44 @@ func buildGraph(flow []Step) (domain.ScenarioGraph, error) {
 	seen := make(map[string]bool, len(flow))
 	nodes := make([]domain.Node, 0, len(flow))
 	for _, st := range flow {
-		if st.ID == "" {
-			return domain.ScenarioGraph{}, fmt.Errorf("scenariofile: every step needs an id")
-		}
 		if seen[st.ID] {
-			return domain.ScenarioGraph{}, fmt.Errorf("scenariofile: duplicate step id %q", st.ID)
+			return domain.ScenarioGraph{}, domain.Tell(
+				fmt.Sprintf("duplicate step id %q", st.ID),
+				fmt.Sprintf("id가 %q인 단계가 둘이에요. 단계마다 다르게 써 주세요", st.ID))
 		}
 		seen[st.ID] = true
 		node := domain.Node{ID: domain.ID(st.ID)}
 		if st.Request != "" {
-			node.APITemplateID = templateID(st.ID)
+			node.APITemplateID = TemplateID(st.ID)
 		}
 		nodes = append(nodes, node)
 	}
 
-	var edges []domain.Edge
+	edges := []domain.Edge{} // never null: a journey of one step has none
+	var leave []domain.Edge
 	for i := 0; i < len(flow)-1; i++ {
 		from, to := flow[i], flow[i+1]
-		weight := from.Weight
-		if weight == 0 {
-			weight = 1
-		}
+		weight := from.goOn()
 		edges = append(edges, domain.Edge{
 			From:       domain.ID(from.ID),
 			To:         domain.ID(to.ID),
 			Weight:     weight,
 			Dependency: to.DependsOn == from.ID,
 		})
+		if weight >= 0 && weight < 1 {
+			leave = append(leave, domain.Edge{From: domain.ID(from.ID), Weight: 1 - weight})
+		}
+	}
+	if len(leave) > 0 {
+		exit := "exit"
+		for seen[exit] {
+			exit = "_" + exit
+		}
+		nodes = append(nodes, domain.Node{ID: domain.ID(exit)})
+		for _, e := range leave {
+			e.To = domain.ID(exit)
+			edges = append(edges, e)
+		}
 	}
 	// A DependsOn that does not point at the immediately preceding step becomes
 	// an explicit required edge so the dependency is still enforced.
@@ -1267,7 +1307,9 @@ func buildGraph(flow []Step) (domain.ScenarioGraph, error) {
 			continue
 		}
 		if !seen[st.DependsOn] {
-			return domain.ScenarioGraph{}, fmt.Errorf("scenariofile: step %q dependsOn unknown step %q", st.ID, st.DependsOn)
+			return domain.ScenarioGraph{}, domain.Tell(
+				fmt.Sprintf("step %q dependsOn unknown step %q", st.ID, st.DependsOn),
+				fmt.Sprintf("%q 단계의 dependsOn에 적힌 %q 단계가 없어요", st.ID, st.DependsOn))
 		}
 		if i > 0 && flow[i-1].ID == st.DependsOn {
 			continue // already marked on the consecutive edge above
@@ -1280,7 +1322,15 @@ func buildGraph(flow []Step) (domain.ScenarioGraph, error) {
 			From: domain.ID(st.DependsOn), To: domain.ID(st.ID), Weight: 0, Dependency: true,
 		})
 	}
-	return domain.ScenarioGraph{ID: "scenario", Nodes: nodes, Edges: edges}, nil
+	return domain.ScenarioGraph{ID: journeyID, Nodes: nodes, Edges: edges}, nil
+}
+
+// goOn is the share of visitors who take the next step.
+func (st Step) goOn() float64 {
+	if st.Weight == nil {
+		return 1
+	}
+	return *st.Weight
 }
 
 // buildWorkload maps the Open block onto a domain workload model, picking the
@@ -1304,6 +1354,11 @@ func buildWorkload(o Open) (domain.WorkloadModel, error) {
 		PeakRate:    o.To,
 		RampSeconds: o.RampSeconds,
 		HoldSeconds: o.HoldSeconds,
+	}
+	if shape == domain.RateRamp && arrival.RampSeconds == 0 {
+		// Without a time of its own the climb takes all there is. With none at all the
+		// load would be at the top from the first second.
+		arrival.RampSeconds = max(o.ForSeconds-o.HoldSeconds, 0)
 	}
 	// A constant scenario expresses its single rate as Rate; carry it into both
 	// fields so the rate function and the back-pressure ceiling agree.
@@ -1336,30 +1391,48 @@ func buildWorkload(o Open) (domain.WorkloadModel, error) {
 	return model, nil
 }
 
+// inStep says in which step a mistake is.
+func inStep(id string, err error) error {
+	return domain.TellWhy(fmt.Sprintf("step %q: ", id), fmt.Sprintf("%q 단계: ", id), err)
+}
+
+// valueRE matches what stands for a value: {{.id}}, or {{ .id }} as others write it.
+var valueRE = regexp.MustCompile(`\{\{.*?\}\}`)
+
 // parseRequest splits a "METHOD /path" shorthand into its parts.
 func parseRequest(req string) (method, path string, err error) {
-	fields := strings.Fields(req)
-	if len(fields) != 2 {
-		return "", "", fmt.Errorf("request %q must be \"METHOD /path\"", req)
+	req = strings.TrimSpace(req)
+	word, path := req, ""
+	if at := strings.IndexFunc(req, unicode.IsSpace); at >= 0 {
+		word, path = req[:at], strings.TrimSpace(req[at:])
 	}
-	method = strings.ToUpper(fields[0])
-	path = fields[1]
-	if !strings.HasPrefix(path, "/") {
-		return "", "", fmt.Errorf("request path %q must start with /", path)
+	method = strings.ToUpper(word)
+	switch {
+	case path == "":
+		err = domain.Tell(
+			fmt.Sprintf("request %q must be \"METHOD /path\"", req),
+			fmt.Sprintf("request에는 메서드와 경로를 함께 써 주세요. 예: GET /items. 지금은 %q예요", req))
+	case !slices.Contains(methods, method):
+		err = domain.Tell(
+			fmt.Sprintf("%s is not an HTTP method; use one of %s", word, strings.Join(methods, ", ")),
+			fmt.Sprintf("%s 메서드는 없어요. 이 중에서 써 주세요: %s", word, strings.Join(methods, ", ")))
+	case !strings.HasPrefix(path, "/"):
+		err = domain.Tell(
+			fmt.Sprintf("request path %q must start with /", path),
+			fmt.Sprintf("%q 경로는 /로 시작해야 해요", path))
+	case strings.ContainsFunc(valueRE.ReplaceAllString(path, ""), unicode.IsSpace):
+		err = domain.Tell(
+			fmt.Sprintf("request path %q has a space in it; write %%20 instead", path),
+			fmt.Sprintf("%q 경로에 빈칸이 있어요. 빈칸은 %%20으로 써 주세요", path))
+	}
+	if err != nil {
+		return "", "", err
 	}
 	return method, path, nil
 }
 
-// hostOf returns the host (without port) of a base URL, for the default allowlist.
-func hostOf(raw string) (string, error) {
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return "", fmt.Errorf("scenariofile: target %q is not a valid URL", raw)
-	}
-	return u.Hostname(), nil
-}
-
-func templateID(stepID string) domain.ID { return domain.ID("t_" + stepID) }
+// TemplateID is what the request of a step is called in the run that a flow becomes.
+func TemplateID(stepID string) domain.ID { return domain.ID("t_" + stepID) }
 
 func makeUsers(n int) []load.VirtualUser {
 	users := make([]load.VirtualUser, n)

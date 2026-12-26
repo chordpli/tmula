@@ -5,9 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/chordpli/tmula/server/internal/mask"
 )
 
 // ID is an opaque identifier for domain entities.
@@ -28,6 +33,9 @@ type TargetEnv struct {
 	Allowlist []string `json:"allowlist"` // host patterns permitted as targets
 	RateCap   RateCap  `json:"rateCap"`
 	EnvClass  EnvClass `json:"envClass"`
+	// SkipTLSVerify accepts any certificate. Staging servers often have one that
+	// only the company's own machines trust.
+	SkipTLSVerify bool `json:"skipTlsVerify,omitempty"`
 }
 
 // Validate enforces the invariants required before traffic may be sent.
@@ -58,6 +66,20 @@ type APITemplate struct {
 	Headers         map[string]string `json:"headers,omitempty"`
 	PayloadTemplate string            `json:"payloadTemplate,omitempty"`
 	Extract         map[string]string `json:"extract,omitempty"`
+	// Seen is how often each concrete path of this endpoint appeared in the
+	// traffic the scenario was learned from, e.g. {"/items/57": 120, "/items/12":
+	// 40}. When set, visits ask for these paths in the same proportion instead of
+	// always for Path: a thousand visitors opening the same item only measure a
+	// cache, and one broken item would never be found.
+	Seen map[string]int `json:"seen,omitempty"`
+	// OwnLogin are headers for whoever has a token of their own. They take the place of those
+	// in Headers, which are the same for everybody. Nobody writes them: a spec that is ready to
+	// run has them where no step says what to do with the token.
+	OwnLogin map[string]string `json:"ownLogin,omitempty"`
+	// SomebodyElse says that the step signs everybody in as the same person, although each
+	// has come with a login of their own. It goes out like from another browser: without the
+	// visitor's cookies, and those in the answer are not theirs. Nobody writes this either.
+	SomebodyElse bool `json:"somebodyElse,omitempty"`
 }
 
 // Validate checks the template is callable.
@@ -68,8 +90,24 @@ func (a APITemplate) Validate() error {
 	if a.Method == "" || a.Path == "" {
 		return fmt.Errorf("api template %q: method and path are required", a.ID)
 	}
+	for path, n := range a.Seen {
+		if path == "" || n < 0 {
+			return fmt.Errorf("api template %q: seen needs paths with counts of 0 or more (got %q: %d)", a.ID, path, n)
+		}
+	}
 	return nil
 }
+
+// Name is what a person calls the request, such as GET /items/{itemId}. Names end up in
+// results that people share, so neither the query nor a token or a person in the path is
+// part of it.
+func (a APITemplate) Name() string {
+	path, _, _ := strings.Cut(a.Path, "?")
+	return a.Method + " " + mask.Address(filledIn.ReplaceAllString(path, "{$1}"))
+}
+
+// filledIn is what every visitor puts into a path, such as {{.itemId}} or {{uuid}}.
+var filledIn = regexp.MustCompile(`{{-?\s*\.?(\w+)[^}]*}}`)
 
 // --- Scenario graph ---------------------------------------------------------
 
@@ -79,6 +117,10 @@ func (a APITemplate) Validate() error {
 type Node struct {
 	ID            ID `json:"id"`
 	APITemplateID ID `json:"apiTemplateId,omitempty"`
+	// Label is what a person calls the step, e.g. "GET /product/{id}". Without one
+	// the step is named after its request line, which for a learned endpoint would
+	// be one arbitrary product.
+	Label string `json:"label,omitempty"`
 }
 
 // Edge is a possible transition between nodes. When Dependency is true the
@@ -144,7 +186,43 @@ type Credential struct {
 	Secret    string        `json:"-"`
 	Refresh   string        `json:"-"`
 	ExpiresIn time.Duration `json:"-"`
+	// Visitor is the name the account was made under in this run, the {{.visitor}} of the
+	// sign-up. It is empty for every other login.
+	Visitor string `json:"-"`
+	// Made says that the run has made the account, so it may delete it again. One that was
+	// there before is somebody's.
+	Made bool `json:"-"`
+	// Unsure says that the server gave no clear answer to a sign-up. It may have made the
+	// account all the same.
+	Unsure bool `json:"-"`
+	// Names are the fields in which the sign-up has told the server that name, such as email and
+	// loginId. An answer about the visitor has it in the same ones.
+	Names []string `json:"-"`
+	// Others names the first request of the sign-up after which the server may take the visitor
+	// for somebody else, such as the admin who has made the account. It is "" if nobody else
+	// was in sight.
+	Others string `json:"-"`
+	// Cookies are what the server had the browser keep at the login. The visit begins with
+	// them. InCookie says that the token is one of them, so it needs no header.
+	Cookies  []SetCookies `json:"-"`
+	InCookie bool         `json:"-"`
 }
+
+// SetCookies is what one answer had the browser keep, and the address it came from.
+type SetCookies struct {
+	From *url.URL
+	Set  []*http.Cookie
+}
+
+// HasCookie reports whether a cookie of that name is among those.
+func HasCookie(all []SetCookies, name string) bool {
+	return slices.ContainsFunc(all, func(answer SetCookies) bool {
+		return slices.ContainsFunc(answer.Set, func(ck *http.Cookie) bool { return ck.Name == name })
+	})
+}
+
+// Empty reports whether there is nothing to show who somebody is.
+func (c Credential) Empty() bool { return c.Subject == "" && c.Secret == "" && len(c.Cookies) == 0 }
 
 // UnmarshalJSON reads the INBOUND wire shape the console posts for an inline
 // credential entry: {"subject","token"} — token lands in Secret. Without this,
@@ -210,31 +288,24 @@ const (
 	AdvisoryOpenIDConnectDiscovery = "openidconnect-discovery"
 )
 
-// Message renders the advisory into a human-readable, actionable sentence for the CLI.
-// It is the single source of truth for the advisory copy so `tmula init` and `tmula run`
-// (and any other surface) describe a code identically. An unknown code degrades to the
-// bare code plus its detail rather than an empty string, so a newly-added advisory is
-// never invisible.
-func (a AuthAdvisory) Message() string {
+// Message says what the advisory means and what to do about it. An unknown code is shown
+// as it is, so that a new advisory is never invisible.
+func (a AuthAdvisory) Message() Text {
+	detail := a.Detail
 	switch a.Code {
 	case AdvisoryMintManagedIDP:
-		host := a.Detail
-		if host == "" {
-			host = "a managed identity provider"
+		return Text{
+			English: fmt.Sprintf("the tokens are issued by %s, and only it can sign them. Tokens that tmula signs itself (auth.mint) will be refused, so let the visitors log in there (auth.login)", detail),
+			Korean:  fmt.Sprintf("토큰은 %s에서만 서명할 수 있어요. tmula가 직접 서명한 토큰(auth.mint)은 거절되니, 방문자가 그곳에 로그인하게 하세요(auth.login)", detail),
 		}
-		return fmt.Sprintf("the token issuer is a managed IdP (%s) whose signing key you do not hold — the mint strategy cannot forge tokens it will accept; use the login strategy against the IdP instead", host)
 	case AdvisoryOpenIDConnectDiscovery:
-		url := a.Detail
-		if url == "" {
-			url = "the issuer's discovery document"
+		return Text{
+			English: fmt.Sprintf("how to log in is described at %s. The address that hands out tokens is called token_endpoint there; put it into auth.login", detail),
+			Korean:  fmt.Sprintf("로그인하는 방법은 %s 주소에 적혀 있어요. 그 안의 token_endpoint 주소를 auth.login에 넣으세요", detail),
 		}
-		return fmt.Sprintf("the security scheme is OpenID Connect; its discovery document (%s) names the token endpoint — point auth.login at that token URL (POST /auth/discover can fetch it for you)", url)
-	default:
-		if a.Detail != "" {
-			return fmt.Sprintf("%s (%s)", a.Code, a.Detail)
-		}
-		return a.Code
 	}
+	unknown := strings.TrimSpace(a.Code + " " + detail)
+	return Text{English: unknown, Korean: unknown}
 }
 
 // CredentialSourceRef is a non-secret pointer to an external credential pool: a
@@ -295,8 +366,7 @@ type CredentialPool struct {
 	// KeepAccounts opts a bootstrap-signup run out of teardown: the provisioned
 	// accounts are left in place after the run instead of being deprovisioned. It is
 	// the ONLY escape from the gating-safety rule that a bootstrap pool without a
-	// teardown flow is rejected — and it lets a kept-accounts run reproduce later
-	// under the same still-live principals. Ignored by other strategies. omitempty
+	// teardown flow is rejected. Ignored by other strategies. omitempty
 	// keeps a non-bootstrap pool serializing byte-identically.
 	KeepAccounts bool `json:"keepAccounts,omitempty"`
 	// LoginFlowID names the standalone login flow a CredLogin pool walks to mint a
@@ -433,37 +503,6 @@ func (c CredentialPool) EffectiveLoginScope() LoginScope {
 
 // --- Load profile -----------------------------------------------------------
 
-// ProfileShape parameterizes a load strategy over time.
-type ProfileShape struct {
-	StartConcurrency int `json:"startConcurrency,omitempty"`
-	PeakConcurrency  int `json:"peakConcurrency,omitempty"`
-	RampSeconds      int `json:"rampSeconds,omitempty"`
-	HoldSeconds      int `json:"holdSeconds,omitempty"`
-}
-
-// LoadProfile concentrates load on a target API using a strategy + shape.
-type LoadProfile struct {
-	ID          ID           `json:"id"`
-	TargetAPIID ID           `json:"targetApiId"`
-	Strategy    LoadStrategy `json:"strategy"`
-	Shape       ProfileShape `json:"shape"`
-}
-
-// Validate checks the profile is well-formed.
-func (l LoadProfile) Validate() error {
-	if !l.Strategy.Valid() {
-		return fmt.Errorf("load profile %q: invalid strategy %q", l.ID, l.Strategy)
-	}
-	if l.TargetAPIID == "" {
-		return fmt.Errorf("load profile %q: targetApiId is required", l.ID)
-	}
-	s := l.Shape
-	if s.StartConcurrency < 0 || s.PeakConcurrency < 0 || s.RampSeconds < 0 || s.HoldSeconds < 0 {
-		return fmt.Errorf("load profile %q: shape parameters must be non-negative", l.ID)
-	}
-	return nil
-}
-
 // --- Experiment -------------------------------------------------------------
 
 // ExperimentParams are the run-time knobs for an experiment.
@@ -507,13 +546,19 @@ func (e Experiment) Validate() error {
 
 // RunExecution is one execution of an experiment.
 type RunExecution struct {
-	ID           ID         `json:"id"`
-	ExperimentID ID         `json:"experimentId"`
-	Mode         RunMode    `json:"mode"`
-	Status       RunStatus  `json:"status"`
-	StartedAt    time.Time  `json:"startedAt"`
-	EndedAt      *time.Time `json:"endedAt,omitempty"`
-	KillReason   string     `json:"killReason,omitempty"`
+	ID           ID `json:"id"`
+	ExperimentID ID `json:"experimentId"`
+	// Name and Target tell a person which run this was: the experiment's name and
+	// the base URL it was sent to.
+	Name       string     `json:"name,omitempty"`
+	Target     string     `json:"target,omitempty"`
+	Mode       RunMode    `json:"mode"`
+	Status     RunStatus  `json:"status"`
+	StartedAt  time.Time  `json:"startedAt"`
+	EndedAt    *time.Time `json:"endedAt,omitempty"`
+	KillReason string     `json:"killReason,omitempty"`
+	// KillText is KillReason for the person in front of the screen, if it was made for one.
+	KillText Text `json:"killText,omitempty"`
 	// Workers is the number of remote workers a distributed run fanned out to
 	// (0 for a local run). It is persisted on the run so a report rebuilt from the
 	// store (after eviction or a restart) can show the same topology the live one
@@ -521,126 +566,57 @@ type RunExecution struct {
 	Workers int `json:"workers,omitempty"`
 }
 
-// MetricSample is one observed client-side data point.
-type MetricSample struct {
-	RunID      ID        `json:"runId"`
-	TS         time.Time `json:"ts"`
-	APIID      ID        `json:"apiId"`
-	StatusCode int       `json:"statusCode"`
-	LatencyMs  float64   `json:"latencyMs"`
-	ErrorClass string    `json:"errorClass,omitempty"`
-	WorkerID   string    `json:"workerId,omitempty"`
-}
-
-// Finding is a classified issue surfaced by a run.
+// Finding is something that is wrong with the target. The gates of a pipeline count
+// findings, and two runs are compared by them.
 type Finding struct {
 	RunID    ID              `json:"runId"`
 	Category FindingCategory `json:"category"`
-	Severity Severity        `json:"severity"`
-	// EvidenceRef is the stable identity of what the finding is about: the API
-	// id for per-endpoint findings, the metric name (e.g. "error-rate") for
-	// threshold findings, "run-wide" for summary-derived aggregates. It carries
-	// no run-specific numbers, so the same issue keys identically across runs.
-	EvidenceRef string    `json:"evidenceRef,omitempty"`
-	FirstSeen   time.Time `json:"firstSeen"`
-	Description string    `json:"description"`
-	// Count is the number of occurrences behind the finding (errors surfaced,
-	// contract violations, length of the failure streak). Zero when the
-	// category has no occurrence count (threshold findings carry rates, which
-	// stay in the description).
+	// Where is the id of the step it is about, or the name of the limit. It is how the
+	// finding is recognized in another run.
+	Where string `json:"where"`
+	// Text says it in a few words.
+	Text Text `json:"text"`
+	// Cause answers "load or bug?" in the words of the verdict: load, bug, both, lasting
+	// or unclear.
+	Cause string `json:"cause,omitempty"`
+	// RPS is the load at which a step gave way, in requests per second.
+	RPS float64 `json:"rps,omitempty"`
+	// Count is how many of Calls requests went wrong. Visits that were walked again to
+	// find out why are not in it.
 	Count int `json:"count,omitempty"`
-	// Evidence, when present, is the diagnostic bundle behind the finding:
-	// representative sessions with reproduce coordinates, the status-code
-	// distribution and the failure timing across the run window. It is
-	// optional (omitempty) so findings persisted before the bundle existed —
-	// and the coarse summary-derived findings, which retain no per-request
-	// data — round-trip unchanged.
-	Evidence *FindingEvidence `json:"evidence,omitempty"`
-	// RootCauseClass is the verdict `tmula reproduce` stamps after replaying
-	// one of the finding's evidence sessions in isolation: RootCauseFunctional
-	// when every attempt reproduced the failure without load,
-	// RootCauseLoadDependent when none did, RootCauseFlaky in between. It is a
-	// signal, not a proof — the replay recreates the traffic composition, not
-	// the original timing or target state. Empty (omitted on the wire) until a
-	// reproduce pass runs, so legacy findings round-trip unchanged.
-	RootCauseClass string `json:"rootCauseClass,omitempty"`
+	Calls int `json:"calls,omitempty"`
 }
 
-// Root-cause classes a reproduce pass can stamp on a finding (see
-// Finding.RootCauseClass).
+// The languages tmula speaks.
 const (
-	// RootCauseFunctional: the failure reproduced on every isolated attempt —
-	// it does not need load, so it is likely a plain functional bug.
-	RootCauseFunctional = "functional"
-	// RootCauseLoadDependent: the failure reproduced on no isolated attempt —
-	// it likely needs the original concurrency/saturation to manifest.
-	RootCauseLoadDependent = "load-dependent"
-	// RootCauseFlaky: the failure reproduced on some attempts only.
-	RootCauseFlaky = "flaky"
+	English = "en"
+	Korean  = "ko"
 )
 
-// FindingEvidence is the diagnostic bundle attached to a finding so it can be
-// acted on without re-running the experiment: which sessions hit the issue
-// (and how to replay them), which status codes came back, and when in the run
-// the occurrences clustered.
-//
-// JSON field naming here is part of the masking contract: the shared-report
-// path (api/share.go) runs the deny-by-default PII masker over the report
-// JSON, and that masker redacts any field whose NAME contains a sensitive
-// substring — including "session". Session and node ids are synthetic tmula
-// identifiers, not PII, so the wire names below ("vus", "vu", "path", ...)
-// are deliberately chosen to carry them past the masker intact.
-type FindingEvidence struct {
-	// Sessions are up to a handful of representative sessions behind the
-	// finding, chosen for diagnosability (the earliest occurrences plus the
-	// slowest of the rest) rather than arrival order. Empty when the producing
-	// path could not attribute requests to sessions.
-	Sessions []EvidenceSession `json:"vus,omitempty"`
-	// TimeBuckets distribute the finding's occurrences over four fixed
-	// quarters of the observed run window, so a report shows whether they
-	// cluster early in ramp-up or late in soak. Omitted when no occurrence
-	// carried a timestamp.
-	TimeBuckets []EvidenceBucket `json:"timeBuckets,omitempty"`
-	// StatusCounts tallies the HTTP status codes of every occurrence (not just
-	// the representative sessions). Transport-level failures carry no code and
-	// are visible through the sessions' ErrorClass instead.
-	StatusCounts map[int]int `json:"statusCounts,omitempty"`
+// Text is a phrase in every language tmula speaks.
+type Text map[string]string
+
+// Limits are what a run may not exceed. A crowd makes any server slow or fail
+// eventually, so nothing is a limit unless somebody set it.
+type Limits struct {
+	// ErrorRate is the share of failed requests, from 0 to 1.
+	ErrorRate float64 `json:"errorRate,omitempty"`
+	// P95LatencyMs is the time within which 95 of 100 requests have to be answered.
+	P95LatencyMs float64 `json:"p95LatencyMs,omitempty"`
 }
 
-// EvidenceSession is one representative session behind a finding: its
-// identity (the X-Tmula-Session-ID correlation value to grep server logs
-// for), the seed coordinates a reproduce command replays it from, the journey
-// it walked, and the request that surfaced the issue.
-type EvidenceSession struct {
-	// SessionID is the virtual-user/session label, sent to the target as the
-	// X-Tmula-Session-ID header on every request the session made.
-	SessionID string `json:"vu"`
-	// Seed is the session's walk seed and UserIndex the offset that derives it
-	// from the run seed (run seed + UserIndex == Seed): the pool index for the
-	// closed model, the arrival number for the open model, the global user
-	// index for a distributed shard.
-	Seed      int64 `json:"seed"`
-	UserIndex int64 `json:"userIndex"`
-	// Persona is the segment label the session was drawn from ("" when the run
-	// had no persona mix).
-	Persona string `json:"persona,omitempty"`
-	// Path is the node sequence the session traversed up to and including the
-	// request below. Empty when the producing path does not carry journeys
-	// (the distributed stream ships no per-request path).
-	Path []ID `json:"path,omitempty"`
-	// The request that surfaced the issue: status (0 for transport-level
-	// failures), latency, error class and completion time.
-	StatusCode int       `json:"statusCode,omitempty"`
-	LatencyMs  float64   `json:"latencyMs"`
-	ErrorClass string    `json:"errorClass,omitempty"`
-	TS         time.Time `json:"ts"`
-}
-
-// EvidenceBucket is one fixed quarter of the run window and how many of the
-// finding's occurrences fell into it.
-type EvidenceBucket struct {
-	Label string `json:"label"`
-	Count int    `json:"count"`
+// Validate rejects limits that make no sense.
+func (l *Limits) Validate() error {
+	if l == nil {
+		return nil
+	}
+	if !(l.ErrorRate >= 0 && l.ErrorRate <= 1) {
+		return fmt.Errorf("limits: errorRate is a share between 0 and 1, got %v", l.ErrorRate)
+	}
+	if !(l.P95LatencyMs >= 0) || math.IsInf(l.P95LatencyMs, 0) {
+		return fmt.Errorf("limits: p95LatencyMs is a time in milliseconds, got %v", l.P95LatencyMs)
+	}
+	return nil
 }
 
 // MetricQuery names one PromQL expression to correlate with a run.
@@ -698,19 +674,4 @@ type MetricPoint struct {
 type MetricSeries struct {
 	Name   string        `json:"name"`
 	Points []MetricPoint `json:"points"`
-}
-
-// ReportShare grants read-only access to a run report via an opaque token.
-type ReportShare struct {
-	ID        ID         `json:"id"`
-	RunID     ID         `json:"runId"`
-	Token     string     `json:"token"`
-	Scope     AccessRole `json:"scope"`
-	CreatedAt time.Time  `json:"createdAt"`
-	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
-}
-
-// Expired reports whether the share is past its expiry at time now.
-func (r ReportShare) Expired(now time.Time) bool {
-	return r.ExpiresAt != nil && now.After(*r.ExpiresAt)
 }

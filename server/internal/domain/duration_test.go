@@ -8,10 +8,9 @@ import (
 )
 
 // TestMintSpecDurationWireForms pins that a mint spec accepts its TTL/Leeway as a
-// human duration STRING (what the web console posts and a hand-authored spec writes)
+// human duration STRING (what a hand-authored spec writes)
 // AND as a nanosecond number (what a Go-marshaled ShardSpec produces), and marshals
-// back as a string. Before flexDuration, a string 400'd every web-authored mint run
-// and the mint "Test token" preflight with "cannot unmarshal string into ... TTL".
+// back as a string.
 func TestMintSpecDurationWireForms(t *testing.T) {
 	t.Run("string ttl (web/hand-authored)", func(t *testing.T) {
 		var m MintSpec

@@ -46,9 +46,8 @@ func TestSchedulerSurfacesAuthSetupErrors(t *testing.T) {
 			Arrival:         domain.ArrivalProfile{Shape: domain.RateConstant, PeakRate: 50},
 			DurationSeconds: 4,
 		},
-		Seed:  1,
-		RunID: "run-flaky-auth",
-		Auth:  flakyAuthProvider{},
+		Seed: 1,
+		Auth: flakyAuthProvider{},
 	})
 	if err != nil {
 		t.Fatalf("run should NOT fail — the open model skips the sessions it cannot authenticate: %v", err)
@@ -109,9 +108,8 @@ func TestSchedulerInjectsPerSessionCredentials(t *testing.T) {
 			Arrival:         domain.ArrivalProfile{Shape: domain.RateConstant, PeakRate: 50},
 			DurationSeconds: 4,
 		},
-		Seed:  1,
-		RunID: "run-auth",
-		Auth:  provider,
+		Seed: 1,
+		Auth: provider,
 	})
 	if err != nil {
 		t.Fatalf("run: %v", err)
@@ -162,8 +160,7 @@ func TestSchedulerNoAuthIsUnauthenticated(t *testing.T) {
 			Arrival:         domain.ArrivalProfile{Shape: domain.RateConstant, PeakRate: 50},
 			DurationSeconds: 2,
 		},
-		Seed:  1,
-		RunID: "run-noauth",
+		Seed: 1,
 		// Auth deliberately nil.
 	})
 	if err != nil {

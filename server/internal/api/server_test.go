@@ -6,14 +6,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/chordpli/tmula/server/internal/domain"
 	"github.com/chordpli/tmula/server/internal/load"
+	"github.com/chordpli/tmula/server/internal/obs"
+	"github.com/chordpli/tmula/server/internal/verdict"
 )
 
 func sutOK() *httptest.Server {
@@ -118,52 +122,43 @@ func TestExperimentLifecycle(t *testing.T) {
 	}
 }
 
-// TestRunCapEvictsTerminalRuns drives the retention bound directly: with a small
-// cap, exceeding it evicts the oldest TERMINAL runs (and their specs) while
-// keeping a still-running run and the most recently inserted runs. A running run
-// is never evicted even if it is the oldest.
-func TestRunCapEvictsTerminalRuns(t *testing.T) {
+// TestOldRunsAreForgotten together with their plans, in which there may be passwords. A plan
+// that a newer run has as well stays, and so does a run that is not over: one that was
+// stopped says so at once, but it may have accounts to delete for a long time yet.
+func TestOldRunsAreForgotten(t *testing.T) {
 	s := NewServer(load.NewRESTAdapter(time.Second))
-
-	mkRun := func(id domain.ID, status domain.RunStatus) {
+	for _, r := range []struct {
+		id, plan domain.ID
+		status   domain.RunStatus
+		over     bool
+	}{
+		{"going", "plan-1", domain.RunRunning, false},
+		{"tidying", "plan-2", domain.RunKilled, false},
+		{"old", "plan-3", domain.RunCompleted, true},
+		{"again-1", "plan-4", domain.RunFailed, true},
+		{"again-2", "plan-4", domain.RunKilled, true},
+		{"new", "plan-5", domain.RunCompleted, true},
+	} {
+		rs := &runState{exec: domain.RunExecution{ID: r.id, ExperimentID: r.plan, Status: r.status}, done: make(chan struct{})}
+		if r.over {
+			close(rs.done)
+		}
 		s.mu.Lock()
-		s.specs[id] = RunSpec{}
-		s.registerRunLocked(id, &runState{
-			exec: domain.RunExecution{ID: id, Status: status},
-			done: make(chan struct{}),
-		})
-		// Bound to a small cap so the test does not need 1000 entries.
-		s.enforceRunCapLocked(3)
+		s.specs[r.plan] = RunSpec{}
+		s.registerRunLocked(r.id, rs)
+		s.enforceRunCapLocked(4)
 		s.mu.Unlock()
 	}
-
-	// Oldest is a still-RUNNING run; it must survive eviction despite its age.
-	mkRun("run-running", domain.RunRunning)
-	mkRun("run-old1", domain.RunCompleted)
-	mkRun("run-old2", domain.RunFailed)
-	mkRun("run-old3", domain.RunKilled)
-	mkRun("run-new", domain.RunCompleted)
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if len(s.runs) > 3 {
-		t.Fatalf("runs = %d, want <= cap 3", len(s.runs))
+	if got, want := slices.Sorted(maps.Keys(s.runs)), []domain.ID{"again-2", "going", "new", "tidying"}; !slices.Equal(got, want) {
+		t.Errorf("runs %v, want %v", got, want)
 	}
-	// The running run is never evicted.
-	if _, ok := s.runs["run-running"]; !ok {
-		t.Error("running run was evicted; must never evict a non-terminal run")
+	if got, want := slices.Sorted(maps.Keys(s.specs)), []domain.ID{"plan-1", "plan-2", "plan-4", "plan-5"}; !slices.Equal(got, want) {
+		t.Errorf("plans %v, want %v", got, want)
 	}
-	// The most recent run is retained.
-	if _, ok := s.runs["run-new"]; !ok {
-		t.Error("most recent run was evicted")
-	}
-	// The oldest terminal run is gone, along with its spec.
-	if _, ok := s.runs["run-old1"]; ok {
-		t.Error("oldest terminal run should have been evicted")
-	}
-	if _, ok := s.specs["run-old1"]; ok {
-		t.Error("evicted run's spec should be removed too")
+	if got, want := s.runOrder, []domain.ID{"going", "tidying", "again-2", "new"}; !slices.Equal(got, want) {
+		t.Errorf("in this order: %v, want %v", got, want)
 	}
 }
 
@@ -184,6 +179,38 @@ func waitForStatus(t *testing.T, reportURL string, want domain.RunStatus, timeou
 			t.Fatalf("timed out waiting for status %q, last = %q", want, rep.Run.Status)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestTheLastWordIsWhole: whoever waits for a run stops asking when it is over. However close to
+// its end they ask, a report that says so has the answer in it, and so has the list of runs.
+func TestTheLastWordIsWhole(t *testing.T) {
+	for i := range 1000 {
+		s := NewServer(load.NewRESTAdapter(time.Second))
+		rs := &runState{exec: domain.RunExecution{ID: "r", Status: domain.RunRunning}, collector: obs.NewCollector(), done: make(chan struct{})}
+		s.runs["r"] = rs
+		go func() {
+			rs.mu.Lock()
+			rs.exec.Status, rs.verdict = domain.RunCompleted, &verdict.Analysis{Outcome: verdict.OutcomeHeld}
+			rs.mu.Unlock()
+			close(rs.done)
+		}()
+		for over := false; !over; {
+			if i%2 == 0 {
+				rep := rs.report()
+				if over = !rep.Going; over && (rep.Verdict == nil || rep.Run.Status != domain.RunCompleted) {
+					t.Fatalf("round %d: the run is over, but it is %s and the answer is %v", i, rep.Run.Status, rep.Verdict)
+				}
+				continue
+			}
+			runs, err := s.Runs(1)
+			if err != nil || len(runs) != 1 {
+				t.Fatal(runs, err)
+			}
+			if over = !runs[0].Going; over && (runs[0].Outcome == "" || runs[0].Status != domain.RunCompleted) {
+				t.Fatalf("round %d: the run is over, but the list says %+v", i, runs[0])
+			}
+		}
 	}
 }
 

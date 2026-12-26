@@ -2,7 +2,6 @@ package cluster
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -186,6 +185,7 @@ func (w *WorkerServer) RunShard(req *clusterpb.RunShardRequest, stream grpc.Serv
 		load.WithResultSink(sink),
 		load.WithDeviation(spec.DeviationRate),
 		load.WithThinkTime(spec.ThinkTime),
+		load.WithSkipTLSVerify(spec.SkipTLSVerify),
 	)
 
 	// The Runner seeds user i (local) with seed+i. Offsetting the base seed by
@@ -200,12 +200,9 @@ func (w *WorkerServer) RunShard(req *clusterpb.RunShardRequest, stream grpc.Serv
 	return nil
 }
 
-// RunShardSummary executes the same shard as RunShard but aggregates every
-// request into one obs.Summary on the worker and returns it as a single
-// ShardSummary, instead of streaming a message per request. The users, seeding
-// and partition are identical to RunShard — only the reporting differs — so the
-// master can fold per-worker summaries into run-wide stats at a fixed network and
-// memory cost regardless of request volume.
+// RunShardSummary executes the same shard as RunShard but adds the requests up here
+// and returns the totals, instead of streaming a message per request. The users, seeding
+// and partition are identical to RunShard; only the reporting differs.
 func (w *WorkerServer) RunShardSummary(ctx context.Context, req *clusterpb.RunShardRequest) (*clusterpb.ShardSummary, error) {
 	if err := validateShardRequest(req); err != nil {
 		return nil, err
@@ -217,10 +214,10 @@ func (w *WorkerServer) RunShardSummary(ctx context.Context, req *clusterpb.RunSh
 	if err := spec.Validate(); err != nil {
 		return nil, err
 	}
-	summary := obs.NewSummary()
+	counted := obs.NewCollector()
 	count := int(req.GetUserCount())
 	if count <= 0 {
-		return toShardSummary(summary), nil // empty shard: an empty (mergeable) summary
+		return toShardSummary(counted.Totals()), nil // empty shard: nothing to add
 	}
 	offset := int(req.GetUserOffset())
 	start := domain.ID(req.GetStartNode())
@@ -239,12 +236,9 @@ func (w *WorkerServer) RunShardSummary(ctx context.Context, req *clusterpb.RunSh
 		return nil, aerr
 	}
 
-	// Fold each result straight into the shard's Summary as it completes instead
-	// of buffering the whole shard and summing afterward: Summary.Add is already
-	// mutex-guarded, so it is a concurrency-safe ResultSink, and the worker's
-	// memory stays flat (one fixed-size Summary) no matter how many requests the
-	// shard makes.
-	sink := func(r load.StepResult) { summary.Add(toObservation(r)) }
+	// Counting each result as it completes keeps the worker's memory flat, no matter how
+	// many requests the shard makes.
+	sink := func(r load.StepResult) { counted.Record(r.Resp.StatusCode, r.Resp.LatencyMs, r.Class()) }
 	// Deviation and think time ship with the spec, exactly as on the streaming
 	// path, so the two reporting modes drive identical traffic.
 	runner := load.NewRunner(w.adapter, spec.TargetBaseURL, spec.Templates,
@@ -253,46 +247,24 @@ func (w *WorkerServer) RunShardSummary(ctx context.Context, req *clusterpb.RunSh
 		load.WithResultSink(sink),
 		load.WithDeviation(spec.DeviationRate),
 		load.WithThinkTime(spec.ThinkTime),
+		load.WithSkipTLSVerify(spec.SkipTLSVerify),
 	)
 
 	if _, err := runner.Run(ctx, spec.Graph, start, int(req.GetMaxSteps()), users, req.GetSeed()+int64(offset)); err != nil {
 		return nil, fmt.Errorf("cluster: worker run shard summary: %w", err)
 	}
-	return toShardSummary(summary), nil
+	return toShardSummary(counted.Totals()), nil
 }
 
-// toObservation maps a load step result onto the observation the Summary tallies,
-// deriving the error class exactly as the streaming path does. The cluster path
-// has no input mutation, so Mutated is always false; the Summary ignores TS.
-func toObservation(r load.StepResult) obs.RequestObservation {
-	return obs.RequestObservation{
-		APIID:      r.NodeID,
-		StatusCode: r.Resp.StatusCode,
-		LatencyMs:  r.Resp.LatencyMs,
-		ErrorClass: errorClass(r.Err),
-	}
-}
-
-// toShardSummary serializes a worker's Summary into its wire form, mapping the
-// obs maps onto the proto's keyed counts.
-func toShardSummary(s *obs.Summary) *clusterpb.ShardSummary {
-	d := s.Export()
-	status := make(map[int32]int64, len(d.StatusCounts))
-	for code, n := range d.StatusCounts {
+func toShardSummary(t obs.Totals) *clusterpb.ShardSummary {
+	status := make(map[int32]int64, len(t.StatusCounts))
+	for code, n := range t.StatusCounts {
 		status[int32(code)] = int64(n)
 	}
-	findings := make(map[string]int64, len(d.FindingCounts))
-	for cat, n := range d.FindingCounts {
-		findings[string(cat)] = int64(n)
-	}
 	return &clusterpb.ShardSummary{
-		Total:         int64(d.Total),
-		Errors:        int64(d.Errors),
-		Timeouts:      int64(d.Timeouts),
-		StatusCounts:  status,
-		FindingCounts: findings,
-		HistBuckets:   d.HistBuckets,
-		HistMax:       d.HistMax,
+		Total: int64(t.Total), Errors: int64(t.Errors), Timeouts: int64(t.Timeouts), NotSent: int64(t.NotSent),
+		StatusCounts: status,
+		HistBuckets:  t.Buckets, HistMax: t.Max,
 	}
 }
 
@@ -397,20 +369,7 @@ func toShardResult(r load.StepResult) *clusterpb.ShardResult {
 		ApiId:      string(r.NodeID),
 		StatusCode: int32(r.Resp.StatusCode),
 		LatencyMs:  r.Resp.LatencyMs,
-		ErrorClass: errorClass(r.Err),
-	}
-}
-
-// errorClass maps a step error to a stable class string understood by
-// obs.Collector. A nil error is success (""); a deadline/cancellation is a
-// timeout; anything else is a transport failure.
-func errorClass(err error) string {
-	switch {
-	case err == nil:
-		return ""
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-		return obs.TimeoutClass
-	default:
-		return "transport"
+		ErrorClass: r.Class(),
+		More:       int32(r.Resp.More),
 	}
 }

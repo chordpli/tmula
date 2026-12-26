@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -176,6 +177,49 @@ func TestDistributedRunFailsOnUnreachableWorker(t *testing.T) {
 	report := waitForStatus(t, cp.URL+"/runs/"+run.RunID+"/report", domain.RunFailed, 5*time.Second)
 	if report.Run.KillReason == "" {
 		t.Error("expected a failure reason on the failed distributed run")
+	}
+}
+
+// TestAWorkerThatIsLostOnTheWay: half of the load never came, and the other half was told
+// as "It held".
+func TestAWorkerThatIsLostOnTheWay(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int64
+	sut := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		hits.Add(1)
+		time.Sleep(20 * time.Millisecond)
+	}))
+	t.Cleanup(sut.Close)
+	good, stop := startWorker(t)
+	t.Cleanup(stop)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lost := grpc.NewServer()
+	clusterpb.RegisterClusterServiceServer(lost, cluster.NewWorkerServer())
+	go func() { _ = lost.Serve(lis) }()
+
+	spec := specFor(sut.URL, 2000)
+	spec.Workers = []string{good, lis.Addr().String()}
+	spec.TargetEnv.RateCap = domain.RateCap{MaxRPS: 200, MaxConcurrency: 50}
+	s := NewServer(load.NewRESTAdapter(5 * time.Second))
+	run := begin(t, s, spec)
+	for wait := time.Now().Add(20 * time.Second); hits.Load() < 50; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(wait) {
+			t.Fatal("the load never came")
+		}
+	}
+	lost.Stop()
+	waitTerminal(t, s, run, 20*time.Second)
+	rep, _ := s.reportFor(run)
+	if rep.Run.Status != domain.RunFailed || rep.Verdict != nil || len(rep.Findings) > 0 {
+		t.Errorf("status %q, verdict %+v, findings %+v", rep.Run.Status, rep.Verdict, rep.Findings)
+	}
+	for lang, want := range map[string]string{"en": "so there is no result", "ko": "결과를 낼 수 없어요"} {
+		if said := rep.Run.KillText[lang]; !strings.Contains(said, want) || !strings.Contains(said, lis.Addr().String()) {
+			t.Errorf("%s: %q does not say what happened to %s", lang, said, lis.Addr())
+		}
 	}
 }
 

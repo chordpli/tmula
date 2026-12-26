@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -8,8 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/chordpli/tmula/server/internal/api"
 )
 
 // bootstrapRunSUT serves a signup that mints a unique account, a protected endpoint
@@ -76,7 +82,7 @@ auth:
     flow:
       - id: register
         request: POST /signup
-        body: '{"i":"{{.userIndex}}"}'
+        body: '{"name":"{{.visitor}}"}'
         extract:
           token: accessToken
           uid: id
@@ -111,16 +117,107 @@ func TestRunBootstrapInProcess(t *testing.T) {
 
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	if rec.signups != 3 {
-		t.Errorf("provisioned %d accounts, want 3 (one per virtual user)", rec.signups)
+	if rec.signups != 5 {
+		t.Errorf("provisioned %d accounts, want 5 (one per virtual user, and two to try the teardown)", rec.signups)
 	}
 	for _, a := range rec.authSeen {
 		if a == "Bearer " || a == "" {
 			t.Errorf("a protected request was unauthenticated (%q)", a)
 		}
 	}
-	if len(rec.deleted) != 3 {
-		t.Errorf("deprovisioned %d accounts, want 3 (default teardown)", len(rec.deleted))
+	if len(rec.deleted) != 5 {
+		t.Errorf("deprovisioned %d accounts, want 5 (default teardown)", len(rec.deleted))
+	}
+}
+
+// TestTimeUpStillDeletesTheAccounts: the time a run may take is no reason to leave accounts
+// on the server.
+func TestTimeUpStillDeletesTheAccounts(t *testing.T) {
+	t.Setenv("CLAUDECODE", "")
+	sut, rec := newBootstrapRunSUT()
+	defer sut.Close()
+	usual := sut.Config.Handler
+	sut.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodDelete:
+			time.Sleep(300 * time.Millisecond)
+		case r.URL.Path == "/a":
+			<-r.Context().Done() // never answers
+			return
+		}
+		usual.ServeHTTP(w, r)
+	})
+	file := filepath.Join(t.TempDir(), "slow.yaml")
+	if err := os.WriteFile(file, []byte(fmt.Sprintf(bootstrapRunDoc, sut.URL)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := captureStdoutErr(t, func() error { return runScenario([]string{file, "--timeout", "1s"}) })
+	if err == nil || !strings.Contains(err.Error(), "not over after 1s") {
+		t.Errorf("the time was up, but it says %v", err)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.signups != 5 || len(rec.deleted) != 5 {
+		t.Errorf("of %d accounts only %v were deleted", rec.signups, rec.deleted)
+	}
+}
+
+// TestCtrlCSaysWhatBecomesOfTheAccounts: pressed twice, it leaves them on the server, and
+// nobody should have to find that out later.
+func TestCtrlCSaysWhatBecomesOfTheAccounts(t *testing.T) {
+	t.Setenv("CLAUDECODE", "")
+	sut, rec := newBootstrapRunSUT()
+	defer sut.Close()
+	usual, press := sut.Config.Handler, make(chan struct{})
+	var once sync.Once
+	sut.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		usual.ServeHTTP(w, r)
+		if r.URL.Path == "/a" {
+			once.Do(func() { close(press) })
+			<-r.Context().Done()
+		}
+	})
+	interrupted := func() (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() { <-press; cancel() }()
+		return ctx, cancel
+	}
+	file := filepath.Join(t.TempDir(), "signup.yaml")
+	if err := os.WriteFile(file, []byte(fmt.Sprintf(bootstrapRunDoc, sut.URL)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	said, _ := captureStderr(t, func() error {
+		_, err := captureStdoutErr(t, func() error { return playRun([]string{"run", file}, interrupted) })
+		return err
+	})
+	if !strings.Contains(oneLine(said), "accounts made for this run are deleted first; Ctrl-C again quits at once and leaves them there") {
+		t.Errorf("it only says:\n%s", said)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.signups != 5 || len(rec.deleted) != 5 {
+		t.Errorf("of %d accounts only %v were deleted", rec.signups, rec.deleted)
+	}
+}
+
+// TestFollowWaitsForTheDeleting: a run that was stopped says so at once, long before it is
+// over. What it leaves on the server is only known then.
+func TestFollowWaitsForTheDeleting(t *testing.T) {
+	var asked atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/runs/run-1/report", func(w http.ResponseWriter, _ *http.Request) {
+		over := asked.Add(1) > 3
+		rep := map[string]any{"run": map[string]string{"id": "run-1", "status": "killed"}, "going": !over}
+		if over {
+			rep["notes"] = []map[string]string{{"en": "2 of the 9 accounts are still there"}}
+		}
+		_ = json.NewEncoder(w).Encode(rep)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	rep, err := (&engine{base: srv.URL}).follow(context.Background(), context.Background(), "run-1", func(api.Live) {})
+	if err != nil || len(rep.Notes) != 1 {
+		t.Errorf("%v: it did not wait for the end: %+v", err, rep)
 	}
 }
 

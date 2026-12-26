@@ -1,5 +1,7 @@
 package domain
 
+import "slices"
+
 // EnvClass classifies a target environment. prod is locked by default and
 // requires an explicit unlock (policy §1) before any traffic is sent there.
 type EnvClass string
@@ -109,26 +111,6 @@ func (s LoginScope) Valid() bool {
 	}
 }
 
-// LoadStrategy shapes how load is applied to a target API over time.
-type LoadStrategy string
-
-const (
-	LoadWeight LoadStrategy = "weight"
-	LoadRamp   LoadStrategy = "ramp"
-	LoadSpike  LoadStrategy = "spike"
-	LoadSoak   LoadStrategy = "soak"
-)
-
-// Valid reports whether s is a known load strategy.
-func (s LoadStrategy) Valid() bool {
-	switch s {
-	case LoadWeight, LoadRamp, LoadSpike, LoadSoak:
-		return true
-	default:
-		return false
-	}
-}
-
 // RunMode is the execution topology of a run.
 type RunMode string
 
@@ -168,65 +150,21 @@ func (s RunStatus) Valid() bool {
 	}
 }
 
-// FindingCategory classifies a detected issue.
+// FindingCategory says what kind of trouble a finding is about.
 type FindingCategory string
 
 const (
-	// FindingThreshold: a metric crossed a configured threshold.
-	FindingThreshold FindingCategory = "threshold"
-	// FindingContract: response schema or status did not match expectations.
-	FindingContract FindingCategory = "contract"
-	// FindingMutation: a mutated/invalid input surfaced an error.
-	FindingMutation FindingCategory = "mutation"
-	// FindingAvailability: sustained timeouts/5xx indicate saturation or downtime.
-	FindingAvailability FindingCategory = "availability"
+	// FindingBreaks: the journey gives way as the load rises. A run has one of these at
+	// the most, about the step that goes first. What breaks after it may be nothing but
+	// a consequence.
+	FindingBreaks FindingCategory = "breaks"
+	// FindingFails: requests of a step fail, with a crowd or without one.
+	FindingFails FindingCategory = "fails"
+	// FindingLimit: a limit that was set for the run was exceeded, see Limits.
+	FindingLimit FindingCategory = "limit"
 )
 
 // Valid reports whether c is a known finding category.
 func (c FindingCategory) Valid() bool {
-	switch c {
-	case FindingThreshold, FindingContract, FindingMutation, FindingAvailability:
-		return true
-	default:
-		return false
-	}
-}
-
-// Severity ranks a finding.
-type Severity string
-
-const (
-	SeverityCritical Severity = "critical"
-	SeverityWarning  Severity = "warning"
-	SeverityInfo     Severity = "info"
-)
-
-// Valid reports whether s is a known severity.
-func (s Severity) Valid() bool {
-	switch s {
-	case SeverityCritical, SeverityWarning, SeverityInfo:
-		return true
-	default:
-		return false
-	}
-}
-
-// AccessRole controls what a principal may do.
-type AccessRole string
-
-const (
-	// RoleOperator has full control-plane access (local tool operator).
-	RoleOperator AccessRole = "operator"
-	// RoleViewer may read a shared report (holds a share token), nothing else.
-	RoleViewer AccessRole = "viewer"
-)
-
-// Valid reports whether r is a known access role.
-func (r AccessRole) Valid() bool {
-	switch r {
-	case RoleOperator, RoleViewer:
-		return true
-	default:
-		return false
-	}
+	return slices.Contains([]FindingCategory{FindingBreaks, FindingFails, FindingLimit}, c)
 }

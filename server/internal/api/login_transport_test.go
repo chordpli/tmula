@@ -439,7 +439,7 @@ func TestLoginAuthFormBodyEncodesSpecialCharPassword(t *testing.T) {
 		},
 	}
 	s := NewServer(load.NewRESTAdapter(2 * time.Second))
-	la, err := s.loginAuthFor(spec, guardFor(t, srv.URL))
+	la, err := s.loginAuthFor(aRun(guardFor(t, srv.URL)), spec)
 	if err != nil {
 		t.Fatalf("loginAuthFor: %v", err)
 	}

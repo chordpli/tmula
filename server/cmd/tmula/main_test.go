@@ -2,9 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,9 +17,95 @@ import (
 	"github.com/chordpli/tmula/server/internal/domain"
 )
 
+// TestMain keeps the tests out of the developer's own folder of results, and away from
+// the language of their terminal.
+func TestMain(m *testing.M) {
+	home, err := os.MkdirTemp("", "tmula-test-")
+	if err != nil {
+		panic(err)
+	}
+	for name, value := range map[string]string{
+		"HOME": home, "XDG_CONFIG_HOME": filepath.Join(home, ".config"), "LC_ALL": "en_US.UTF-8", "GITHUB_STEP_SUMMARY": "",
+	} {
+		os.Setenv(name, value)
+	}
+	os.Unsetenv("CLAUDECODE") // whoever runs the tests is not who runs the commands in them
+	code := m.Run()
+	os.RemoveAll(home)
+	os.Exit(code)
+}
+
+// TestRunVersion: each way of asking prints the version and nothing else, and starts
+// nothing.
 func TestRunVersion(t *testing.T) {
-	if err := run([]string{"--version"}); err != nil {
-		t.Fatalf("run --version returned error: %v", err)
+	for _, word := range []string{"version", "--version", "-version", "-v"} {
+		out := captureStdout(t, func() error { return run([]string{word}) })
+		if out != version+"\n" {
+			t.Errorf("tmula %s printed %q, want %q", word, out, version+"\n")
+		}
+	}
+}
+
+// TestUnknownCommand: a typo is an error with a way out. It used to start a server.
+func TestUnknownCommand(t *testing.T) {
+	dir := t.TempDir()
+	notes := filepath.Join(dir, "notes")
+	if err := os.WriteFile(notes, []byte("buy milk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"rnu"}, `unknown command "rnu". Did you mean "run"?`},
+		{[]string{"frobnicate"}, `unknown command "frobnicate". All commands: tmula help`},
+		{[]string{"help", "dmeo"}, `Did you mean "demo"?`},
+		{[]string{"acess.log"}, `there is no file "acess.log"`},
+		{[]string{dir}, "is a folder"},
+		{[]string{notes}, "is nothing tmula can read"},
+		{[]string{"http://localhost:3000"}, " access.log --target http://localhost:3000"},
+		{[]string{"--prot", "80"}, "unknown flag --prot. All flags: tmula serve --help"},
+		{[]string{"rnu", "--lang", "ko"}, `"rnu" 명령은 없어요. 혹시 "run"인가요?`},
+	} {
+		err := run(c.args)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("tmula %s: err = %v, want it to say %q", strings.Join(c.args, " "), err, c.want)
+		}
+		if code := exitCode(err, english); code != 1 {
+			t.Errorf("tmula %s: exit code %d, want 1", strings.Join(c.args, " "), code)
+		}
+	}
+}
+
+// TestExitCode pins what scripts and the GitHub action rely on, and how mistakes look.
+func TestExitCode(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		l    lang
+		code int
+		said string
+	}{
+		{"success", nil, english, 0, ""},
+		{"help", flag.ErrHelp, english, 0, ""},
+		{"the screen says it already", errSaid, english, 1, ""},
+		{"a mistake", errors.New("there is no file \"a\""), english, 1, "error: there is no file \"a\"\n"},
+		{"no engine", notRunning(english, "http://localhost:9", fmt.Errorf("create experiment: %w", &net.OpError{Op: "dial", Err: errors.New("refused")})), english, 1,
+			"error: no tmula answers at http://localhost:9. Start one there with: tmula serve\n"},
+		{"an engine that says no", notRunning(english, "http://localhost:9", errors.New("create experiment: 400")), english, 1, "error: create experiment: 400\n"},
+		{"in Korean", errors.New("파일이 없어요"), korean, 1, "오류: 파일이 없어요\n"},
+		{"package names stay inside", fmt.Errorf("a.yaml: %w", errors.New("api: scenariofile: no steps")), english, 1, "error: a.yaml: no steps\n"},
+		{"addresses stay whole", errors.New("GET /store: refused"), english, 1, "error: GET /store: refused\n"},
+		{"findings", codedError{errFindings, "exit code 2: GET / fails"}, english, 2, "exit code 2: GET / fails\n"},
+		{"new findings", codedError{errNewFindings, "exit code 3: GET / fails"}, english, 3, "exit code 3: GET / fails\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var code int
+			said, _ := captureStderr(t, func() error { code = exitCode(c.err, c.l); return nil })
+			if code != c.code || said != c.said {
+				t.Errorf("exit code %d and %q, want %d and %q", code, said, c.code, c.said)
+			}
+		})
 	}
 }
 
@@ -24,30 +115,33 @@ func TestRunInvalidRole(t *testing.T) {
 	}
 }
 
-// TestSetupStoreLocalInMemory: the zero-config local role gets an in-memory store
-// and a no-op closer that touches no disk.
-func TestSetupStoreLocalInMemory(t *testing.T) {
-	st, closeStore, err := setupStore(domain.RoleLocal, "", "")
-	if err != nil {
-		t.Fatalf("setupStore: %v", err)
+// TestWhereResultsAreKept: in tmula's own folder, in a file, or nowhere, and the same for
+// every role. "none" was once a file with that name for a master.
+func TestWhereResultsAreKept(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for _, role := range []domain.Role{domain.RoleLocal, domain.RoleMaster} {
+		for where, kept := range map[string]bool{"": true, "none": false, filepath.Join(dir, string(role)+".json"): true} {
+			id := domain.ID("run-" + string(role))
+			for start := range 2 {
+				st, closeStore, err := setupStore(role, where, "", english)
+				if err != nil {
+					t.Fatalf("%s, %q: %v", role, where, err)
+				}
+				_, err = st.GetRun(id)
+				if found := err == nil; found != (kept && start == 1) {
+					t.Errorf("%s, %q, start %d: the run is there = %v", role, where, start, found)
+				}
+				if err := st.SaveRun(domain.RunExecution{ID: id, Status: domain.RunCompleted}); err != nil {
+					t.Fatal(err)
+				}
+				closeStore()
+			}
+		}
 	}
-	if st == nil {
-		t.Fatal("store should not be nil")
+	if _, err := os.Stat("none"); err == nil {
+		t.Error(`"none" is a file now`)
 	}
-	closeStore() // must be safe and a no-op (no path configured)
-}
-
-// TestSetupStoreMasterFallsBackToMemory: master without a DSN must not fail; it
-// degrades to an in-memory store so a misconfigured master still serves.
-func TestSetupStoreMasterFallsBackToMemory(t *testing.T) {
-	st, closeStore, err := setupStore(domain.RoleMaster, "", "")
-	if err != nil {
-		t.Fatalf("setupStore master/no-dsn: %v", err)
-	}
-	if st == nil {
-		t.Fatal("store should not be nil on fallback")
-	}
-	closeStore()
 }
 
 // TestSetupStoreLocalSnapshotRoundTrip: with a --store path, the closer writes a
@@ -56,7 +150,7 @@ func TestSetupStoreMasterFallsBackToMemory(t *testing.T) {
 func TestSetupStoreLocalSnapshotRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "snap.json")
 
-	first, closeFirst, err := setupStore(domain.RoleLocal, path, "")
+	first, closeFirst, err := setupStore(domain.RoleLocal, path, "", english)
 	if err != nil {
 		t.Fatalf("setupStore (first, missing file): %v", err)
 	}
@@ -65,7 +159,7 @@ func TestSetupStoreLocalSnapshotRoundTrip(t *testing.T) {
 	}
 	closeFirst() // writes the snapshot
 
-	second, closeSecond, err := setupStore(domain.RoleLocal, path, "")
+	second, closeSecond, err := setupStore(domain.RoleLocal, path, "", english)
 	if err != nil {
 		t.Fatalf("setupStore (second, existing file): %v", err)
 	}
@@ -75,8 +169,67 @@ func TestSetupStoreLocalSnapshotRoundTrip(t *testing.T) {
 	}
 }
 
+// TestSetupStoreLeavesAnUnreadableFileAlone: tmula writes its results over this file
+// when it ends. If it could not read them at the start, that would be the end of them.
+func TestSetupStoreLeavesAnUnreadableFileAlone(t *testing.T) {
+	dir := t.TempDir()
+	cut := filepath.Join(dir, "cut.json")
+	secret := filepath.Join(dir, "secret.json")
+	for _, file := range []string{cut, secret} {
+		if err := os.WriteFile(file, []byte(`{"runs": [{"id": "r1", "sta`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(secret, 0); err != nil {
+		t.Fatal(err)
+	}
+	whys := map[string]string{cut: "unexpected end of JSON input", secret: "permission denied", dir: "is a directory"}
+	if _, err := os.ReadFile(secret); err == nil {
+		delete(whys, secret) // root may read everything
+	}
+	for file, why := range whys {
+		for l, advice := range map[lang]string{english: "Move it away or choose another file with --store", korean: "--store로 다른 파일을 고르세요"} {
+			_, closeStore, err := setupStore(domain.RoleLocal, file, "", l)
+			closeStore()
+			if err == nil {
+				t.Fatalf("%s was accepted as an empty store", file)
+			}
+			for _, want := range []string{file, why, advice} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("%s: err = %v, want it to say %q", l, err, want)
+				}
+			}
+			if strings.Count(err.Error(), file) > 1 {
+				t.Errorf("%s: the file is named twice: %v", l, err)
+			}
+		}
+	}
+	// The command that would have written the file ends with the same error.
+	err := run([]string{"serve", "--store", cut, "--addr", "127.0.0.1:0"})
+	if err == nil || !strings.Contains(err.Error(), cut) {
+		t.Errorf("tmula serve --store: err = %v, want it to name the file", err)
+	}
+	if after, err := os.ReadFile(cut); err != nil || string(after) != `{"runs": [{"id": "r1", "sta` {
+		t.Errorf("the file now holds %q (%v), want it untouched", after, err)
+	}
+}
+
+// Another web site must not put the console into an invisible frame and let the user click
+// in there.
+func TestTheConsoleCannotBeFramed(t *testing.T) {
+	_, handler := newEngineServer(domain.RoleLocal)
+	for _, path := range []string{"/", "/api/runs", "/healthz"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost"+path, nil))
+		if h := rec.Header(); rec.Code != http.StatusOK || h.Get("X-Frame-Options") != "DENY" ||
+			h.Get("Content-Security-Policy") != "frame-ancestors 'none'" || h.Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s: %d %v", path, rec.Code, h)
+		}
+	}
+}
+
 // TestEngineImportStatsWiredE2E is the regression guard for the production
-// import wiring: a review found WithImporterStats referenced only by the api
+// import wiring: a review found it referenced only by the api
 // package's own tests while both real servers (serve and `tmula demo`) still
 // registered the legacy importer, so POST /api/import never returned stats and
 // the web coverage panel stayed invisible. Both servers now assemble their
@@ -106,9 +259,9 @@ func TestEngineImportStatsWiredE2E(t *testing.T) {
 			Sessions       int    `json:"sessions"`
 			Clients        int    `json:"clients"`
 			SkippedSamples []struct {
-				Line   int    `json:"line"`
-				Text   string `json:"text"`
-				Reason string `json:"reason"`
+				Line   int         `json:"line"`
+				Text   string      `json:"text"`
+				Reason domain.Text `json:"reason"`
 			} `json:"skippedSamples"`
 		} `json:"stats"`
 	}
@@ -131,7 +284,7 @@ func TestEngineImportStatsWiredE2E(t *testing.T) {
 		t.Fatalf("skipped = %d with %d sample(s), want the garbage line counted and sampled",
 			got.Stats.Skipped, len(got.Stats.SkippedSamples))
 	}
-	if s := got.Stats.SkippedSamples[0]; s.Line != 4 || s.Reason == "" {
+	if s := got.Stats.SkippedSamples[0]; s.Line != 4 || s.Reason[domain.Korean] == "" {
 		t.Errorf("skipped sample = %+v, want line 4 with a reason", s)
 	}
 }

@@ -20,7 +20,7 @@ auth:
     flow:
       - id: register
         request: POST /signup
-        body: '{"i":"{{.userIndex}}"}'
+        body: '{"i":"{{.visitor}}"}'
         extract:
           token: accessToken
           uid: id
@@ -48,7 +48,7 @@ auth:
     flow:
       - id: register
         request: POST /signup
-        body: '{"i":"{{.userIndex}}"}'
+        body: '{"i":"{{.visitor}}"}'
         extract:
           uid: id
     teardown:
@@ -80,7 +80,7 @@ func TestExpandAuthBootstrapAutoDetect(t *testing.T) {
 	if sf.Capture.Subject != "uid" {
 		t.Errorf("signup capture subject = %q, want uid", sf.Capture.Subject)
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("bootstrap spec with auto-detect capture failed validation: %v", err)
 	}
 }
@@ -120,7 +120,7 @@ func TestExpandAuthBootstrap(t *testing.T) {
 	if spec.Experiment.Params.AuthStrategy != domain.CredBootstrapSignup {
 		t.Errorf("experiment auth strategy = %q, want bootstrap-signup", spec.Experiment.Params.AuthStrategy)
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("expanded bootstrap spec failed validation: %v", err)
 	}
 }
@@ -141,7 +141,7 @@ func TestExpandAuthBootstrapWithoutTeardownRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Expand: %v", err)
 	}
-	if err := spec.Validate(); err == nil {
+	if err := runnable(spec); err == nil {
 		t.Fatal("a bootstrap scenario with no teardown and no keepAccounts must fail validation")
 	}
 }
@@ -165,7 +165,7 @@ func TestExpandAuthBootstrapKeepAccounts(t *testing.T) {
 	if !spec.CredentialPool.KeepAccounts {
 		t.Error("keepAccounts not threaded onto the pool")
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("keepAccounts bootstrap scenario should validate, got: %v", err)
 	}
 }

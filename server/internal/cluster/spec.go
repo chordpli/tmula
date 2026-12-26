@@ -51,10 +51,13 @@ type ShardSpec struct {
 	// a worker enforces the same host allowlist and rate/concurrency cap the
 	// master does, on the actual TargetBaseURL it was handed. Empty Allowlist
 	// means no policy was shipped (the worker then runs unguarded — only for
-	// low-level tests; the control plane always populates these).
+	// low-level tests; the control plane always populates these). The caller gives the
+	// RateCap of the whole run, and each worker gets its share, see encodeShares.
 	Allowlist []string        `json:"allowlist,omitempty"`
 	RateCap   domain.RateCap  `json:"rateCap,omitempty"`
 	EnvClass  domain.EnvClass `json:"envClass,omitempty"`
+	// SkipTLSVerify: see domain.TargetEnv.
+	SkipTLSVerify bool `json:"skipTlsVerify,omitempty"`
 
 	// CredentialSource, when set, is a reference-only pointer (a file path or an
 	// env-var name plus its format — NEVER a secret) to a shared credential pool

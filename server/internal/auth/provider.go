@@ -18,15 +18,6 @@ type Provider interface {
 	Acquire(ctx context.Context, userIndex int) (domain.Credential, error)
 }
 
-// TearDowner deprovisions the principals a provider provisioned. Only the
-// bootstrap-signup provider implements it (a pre-supplied pool owns no accounts);
-// the orchestrator defers Teardown after a run so the real accounts a bootstrap run
-// created do not leak. It is best-effort and idempotent — see
-// BootstrapSignupProvider.Teardown.
-type TearDowner interface {
-	Teardown(ctx context.Context) error
-}
-
 // ProviderDeps carries the per-strategy functions NewProvider injects so the
 // signature does not grow a nil-able positional argument per strategy. A plain
 // pool needs none of them; bootstrap-signup needs Signup; login needs Token. A

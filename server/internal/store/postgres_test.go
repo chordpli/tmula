@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -99,7 +100,7 @@ func TestPostgresStoreRoundTrip(t *testing.T) {
 		t.Fatalf("Migrate (second call) must be idempotent: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = s.pool.Exec(ctx, `TRUNCATE experiments, runs, metrics, findings`)
+		_, _ = s.pool.Exec(ctx, `TRUNCATE experiments, runs, run_stats, findings, run_docs`)
 	})
 
 	// --- Experiment round-trip ---
@@ -157,90 +158,34 @@ func TestPostgresStoreRoundTrip(t *testing.T) {
 		t.Errorf("missing run should be ErrNotFound, got %v", err)
 	}
 
-	// --- Metrics round-trip (ordered, append-only) ---
-	base := time.Now().UTC().Truncate(time.Microsecond)
-	for i := 0; i < 3; i++ {
-		m := domain.MetricSample{
-			RunID:      run.ID,
-			TS:         base.Add(time.Duration(i) * time.Millisecond),
-			APIID:      "api-1",
-			StatusCode: 200 + i,
-			LatencyMs:  float64(10 + i),
-			WorkerID:   "w-1",
-		}
-		if err := s.AppendMetric(m); err != nil {
-			t.Fatalf("AppendMetric[%d]: %v", i, err)
-		}
+	// --- Listing: newest first, whatever offset the writer used ---
+	older := run
+	older.ID, older.StartedAt = "r-pg-older", run.StartedAt.Add(-time.Hour).In(time.FixedZone("KST", 9*3600))
+	if err := s.SaveRun(older); err != nil {
+		t.Fatalf("SaveRun (older): %v", err)
 	}
-	metrics, err := s.Metrics(run.ID)
-	if err != nil {
-		t.Fatalf("Metrics: %v", err)
-	}
-	if len(metrics) != 3 || metrics[0].StatusCode != 200 || metrics[2].StatusCode != 202 {
-		t.Fatalf("metrics round-trip = %+v", metrics)
-	}
-	if metrics[1].LatencyMs != 11 || metrics[1].WorkerID != "w-1" {
-		t.Errorf("metric field round-trip mismatch: %+v", metrics[1])
-	}
-	// Unknown run must yield an empty, non-nil slice (parity with MemStore).
-	if got, err := s.Metrics("no-such-run"); err != nil || got == nil || len(got) != 0 {
-		t.Errorf("unknown-run metrics = %v, %v (want empty non-nil)", got, err)
+	if list, err := s.ListRuns(1); err != nil || len(list) != 1 || list[0].ID != run.ID {
+		t.Errorf("ListRuns(1) = %+v, %v; want only %q", list, err, run.ID)
 	}
 
-	// --- Batched metrics round-trip (AppendMetrics) ---
-	// A separate run keeps these assertions independent of the single-append run
-	// above. The batch must persist every sample, in (ts, seq) order.
-	batchRun := domain.ID("r-pg-batch")
-	bbase := time.Now().UTC().Truncate(time.Microsecond)
-	const batchN = 250 // > a single round-trip's worth; exercises the real batch
-	batch := make([]domain.MetricSample, batchN)
-	for i := range batch {
-		batch[i] = domain.MetricSample{
-			RunID:      batchRun,
-			TS:         bbase.Add(time.Duration(i) * time.Millisecond),
-			APIID:      "api-batch",
-			StatusCode: 200 + i%3,
-			LatencyMs:  float64(i),
-			WorkerID:   "w-batch",
+	// --- Document round-trip (replace semantics) ---
+	for _, v := range []string{"first", "second"} {
+		if err := s.SaveDoc(run.ID, "note", map[string]string{"text": v}); err != nil {
+			t.Fatalf("SaveDoc: %v", err)
 		}
 	}
-	if err := s.AppendMetrics(batch); err != nil {
-		t.Fatalf("AppendMetrics: %v", err)
+	var note map[string]string
+	if err := s.Doc(run.ID, "note", &note); err != nil || note["text"] != "second" {
+		t.Errorf("Doc = %v, %v; want the second version", note, err)
 	}
-	// Empty batch is a no-op, not an error.
-	if err := s.AppendMetrics(nil); err != nil {
-		t.Fatalf("AppendMetrics(nil): %v", err)
-	}
-	got, err := s.Metrics(batchRun)
-	if err != nil {
-		t.Fatalf("Metrics(batch): %v", err)
-	}
-	if len(got) != batchN {
-		t.Fatalf("batched metrics count = %d, want %d", len(got), batchN)
-	}
-	if got[0].LatencyMs != 0 || got[batchN-1].LatencyMs != float64(batchN-1) {
-		t.Errorf("batched metrics order/fields wrong: first=%+v last=%+v", got[0], got[batchN-1])
-	}
-	if got[10].WorkerID != "w-batch" || got[10].APIID != "api-batch" {
-		t.Errorf("batched metric field round-trip mismatch: %+v", got[10])
-	}
-	// A batch containing a sample with no runId must fail atomically: nothing from
-	// the batch is written (the transaction rolls back).
-	badRun := domain.ID("r-pg-batch-bad")
-	if err := s.AppendMetrics([]domain.MetricSample{
-		{RunID: badRun, TS: bbase, StatusCode: 200},
-		{RunID: "", TS: bbase, StatusCode: 200},
-	}); err == nil {
-		t.Error("AppendMetrics with empty runId should error")
-	}
-	if leftover, _ := s.Metrics(badRun); len(leftover) != 0 {
-		t.Errorf("failed batch must roll back, got %d rows for %q", len(leftover), badRun)
+	if err := s.Doc(run.ID, "missing", &note); !errors.Is(err, ErrNotFound) {
+		t.Errorf("missing document should be ErrNotFound, got %v", err)
 	}
 
 	// --- Findings round-trip (replace semantics) ---
 	findings := []domain.Finding{
-		{RunID: run.ID, Category: domain.FindingContract, Severity: domain.SeverityCritical, Description: "first", FirstSeen: base},
-		{RunID: run.ID, Category: domain.FindingThreshold, Severity: domain.SeverityWarning, Description: "second", FirstSeen: base},
+		{RunID: run.ID, Category: domain.FindingBreaks, Where: "first", Text: domain.Text{"en": "first breaks", "ko": "먼저 무너져요"}},
+		{RunID: run.ID, Category: domain.FindingFails, Where: "second"},
 	}
 	if err := s.SaveFindings(run.ID, findings); err != nil {
 		t.Fatalf("SaveFindings: %v", err)
@@ -253,7 +198,7 @@ func TestPostgresStoreRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Findings: %v", err)
 	}
-	if len(gotFindings) != 1 || gotFindings[0].Category != domain.FindingContract || gotFindings[0].Description != "first" {
+	if len(gotFindings) != 1 || !reflect.DeepEqual(gotFindings[0], findings[0]) {
 		t.Fatalf("findings round-trip = %+v", gotFindings)
 	}
 	if got, err := s.Findings("no-such-run"); err != nil || got == nil || len(got) != 0 {

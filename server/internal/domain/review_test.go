@@ -16,17 +16,6 @@ func TestRejectNaNWeight(t *testing.T) {
 	}
 }
 
-func TestLoadProfileShapeNonNegative(t *testing.T) {
-	bad := LoadProfile{TargetAPIID: "x", Strategy: LoadRamp, Shape: ProfileShape{RampSeconds: -1}}
-	if err := bad.Validate(); err == nil {
-		t.Fatal("negative shape parameter must be rejected")
-	}
-	ok := LoadProfile{TargetAPIID: "x", Strategy: LoadRamp, Shape: ProfileShape{PeakConcurrency: 10}}
-	if err := ok.Validate(); err != nil {
-		t.Fatalf("valid profile rejected: %v", err)
-	}
-}
-
 func TestCredentialStringRedactsSecret(t *testing.T) {
 	s := Credential{Subject: "u1", Secret: "super-secret"}.String()
 	if strings.Contains(s, "super-secret") {

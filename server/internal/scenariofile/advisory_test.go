@@ -31,7 +31,7 @@ func TestExpandCarriesAuthAdvisories(t *testing.T) {
 		spec.AuthAdvisories[0].Detail != "tenant.auth0.com" {
 		t.Errorf("spec.AuthAdvisories = %+v, want the scenario's two advisories carried through", spec.AuthAdvisories)
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("expanded spec failed validation: %v", err)
 	}
 }

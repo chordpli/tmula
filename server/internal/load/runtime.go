@@ -1,12 +1,21 @@
 package load
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
+	"maps"
 	"math/rand"
+	"net"
 	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chordpli/tmula/server/internal/domain"
@@ -76,23 +85,55 @@ type StepResult struct {
 	NodeID domain.ID
 	Resp   Response
 	Err    error
-	// Seed is the walk seed this session ran with, stamped on every result so
-	// downstream evidence carries the reproduce coordinate without a side
-	// channel (closed: run seed + pool index; open: run seed + arrival).
+	// URL is the path this step asked for, without the base URL. It differs from
+	// the template's path when the endpoint is visited with the inputs seen in the
+	// learned traffic, and it is what tells "this step is flaky" from "this one
+	// item is broken".
+	URL string
+	// Sent stands for the address and the body as they went out: the same number for the same
+	// request, and 0 when nobody knows.
+	Sent uint64
+	// Seed is the walk seed of this session (closed: run seed + pool index; open: run
+	// seed + arrival). It is how a visit that went wrong is found again.
 	Seed int64
-	// Path is the node sequence the session had traversed up to and including
-	// this step. It is attached only when the step FAILED (an error, or a
-	// status >= 400) and is a reslice of the session's precomputed walk —
-	// shared, never copied — so healthy traffic pays no per-step path cost.
-	Path []domain.ID
-	// ErrorClass, when non-empty, overrides the class the recording layer would
-	// otherwise derive from Resp/Err. The runtime sets it to
-	// obs.ErrorClassAuthRefresh for an exhausted-refresh 401 (the token expired
-	// and re-acquiring it did not recover), so the recording orchestrator carries
-	// that class through to the aggregator — which excuses it from the error rate.
-	// Empty for every ordinary result, so the existing class derivation (transport
-	// on a send error, empty otherwise) is unchanged.
-	ErrorClass string
+}
+
+// Two ways a step can go wrong between requests rather than in one.
+var (
+	errUnprepared = errors.New("a value from an earlier step is missing")
+	errIncomplete = errors.New("the answer lacks a value the journey needs")
+)
+
+// errThere is what a sign-up gets for an account that is there already. It goes on with it.
+var errThere = errors.New("the account is there already")
+
+// Failed reports whether the step counts as an error of the target.
+func (sr StepResult) Failed() bool { return obs.Failed(sr.Resp.StatusCode, sr.Class()) }
+
+// Class says how a step failed to get an answer: "" when it got one, whatever the
+// status. Every path that records results uses it, so a timeout is a timeout in
+// all of them.
+func (sr StepResult) Class() string {
+	var slow net.Error
+	switch {
+	case sr.Err == nil:
+		return ""
+	case errors.Is(sr.Err, ErrNotSent):
+		return obs.NotSentClass
+	case errors.Is(sr.Err, errUnprepared):
+		return obs.UnpreparedClass
+	case errors.Is(sr.Err, errIncomplete):
+		return obs.IncompleteClass
+	case errors.Is(sr.Err, errLogin):
+		return obs.LoginClass
+	case errors.Is(sr.Err, errThere):
+		return obs.FineClass
+	case errors.Is(sr.Err, context.DeadlineExceeded), errors.Is(sr.Err, context.Canceled),
+		errors.As(sr.Err, &slow) && slow.Timeout():
+		return obs.TimeoutClass
+	default:
+		return obs.TransportClass
+	}
 }
 
 // Runner drives many virtual users concurrently through a scenario graph,
@@ -101,13 +142,14 @@ type Runner struct {
 	adapter    Adapter
 	baseURL    string
 	templates  map[domain.ID]domain.APITemplate // keyed by APITemplate ID
+	pickers    map[domain.ID]*pathPicker        // for templates that carry seen paths
 	guard      *safety.Guard                    // optional; nil = no enforcement
 	eventSink  EventSink                        // optional; nil = no per-step events
 	resultSink ResultSink                       // optional; nil = accumulate and return
 	runID      domain.ID
 	scenarioID domain.ID
 	// maxConcurrency caps how many sessions Run drives at once; 0 means use the
-	// maxConcurrentSessions default. It exists so tests can assert the fan-out is
+	// MaxVisitors default. It exists so tests can assert the fan-out is
 	// actually bounded without spawning the full production-sized pool.
 	maxConcurrency int
 	// deviation is the per-step probability (0..1) that a session departs from
@@ -119,6 +161,14 @@ type Runner struct {
 	// pause (the historical closed behavior). It does not affect RunSession,
 	// whose caller owns think time explicitly.
 	think domain.ThinkTime
+	// patience is how long a visitor waits for one answer; 0 leaves it to the
+	// adapter's own timeout. See WithPatience.
+	patience time.Duration
+	// skipTLSVerify: see WithSkipTLSVerify.
+	skipTLSVerify bool
+	// asked says that a teardown has asked the server whom it takes a visitor for, and strange that
+	// it was somebody else. See sender.may.
+	asked, strange atomic.Bool
 	// sleepFn is how a session pauses for think time; the package-level sleep
 	// (a cancellable real timer) by default, overridable via withSleep so tests
 	// can assert pacing against a virtual clock without real waiting.
@@ -140,6 +190,8 @@ type StepEvent struct {
 	LatencyMs float64
 	OK        bool
 	Terminal  bool
+	// More is Response.More.
+	More int
 }
 
 // EventSink receives a StepEvent for every request a session makes. It is called
@@ -161,7 +213,7 @@ type ResultSink func(StepResult)
 // NewRunner builds a Runner. templates is keyed by APITemplate ID; a node with
 // an empty or unknown APITemplateID is treated as a pure state (no request).
 func NewRunner(adapter Adapter, baseURL string, templates map[domain.ID]domain.APITemplate, opts ...RunnerOption) *Runner {
-	r := &Runner{adapter: adapter, baseURL: baseURL, templates: templates, sleepFn: sleep}
+	r := &Runner{adapter: adapter, baseURL: baseURL, templates: templates, pickers: newPathPickers(templates), sleepFn: sleep}
 	for _, o := range opts {
 		o(r)
 	}
@@ -219,6 +271,15 @@ func WithDeviation(rate float64) RunnerOption { return func(r *Runner) { r.devia
 // argument.
 func WithThinkTime(tt domain.ThinkTime) RunnerOption { return func(r *Runner) { r.think = tt } }
 
+// WithPatience makes a visitor give up on a request after d, which counts as a
+// timeout of the target. Nobody waits half a minute for a page, and a run that
+// does would report a hung step long after it hung.
+func WithPatience(d time.Duration) RunnerOption { return func(r *Runner) { r.patience = d } }
+
+// WithSkipTLSVerify sends the requests even when the target's certificate cannot
+// be trusted; see domain.TargetEnv.
+func WithSkipTLSVerify(skip bool) RunnerOption { return func(r *Runner) { r.skipTLSVerify = skip } }
+
 // withSleep overrides how a session pauses for think time. It is unexported
 // because production always wants the real cancellable timer; tests inject a
 // virtual clock so think pacing is asserted without real waiting.
@@ -227,7 +288,7 @@ func withSleep(fn func(context.Context, time.Duration) bool) RunnerOption {
 }
 
 // withMaxConcurrency overrides the session fan-out cap (default
-// maxConcurrentSessions). It is unexported because production always wants the
+// MaxVisitors). It is unexported because production always wants the
 // tuned default; tests use it to bound the pool small enough to assert the cap
 // holds without launching thousands of goroutines.
 func withMaxConcurrency(n int) RunnerOption { return func(r *Runner) { r.maxConcurrency = n } }
@@ -236,31 +297,77 @@ func withMaxConcurrency(n int) RunnerOption { return func(r *Runner) { r.maxConc
 // rate/concurrency cap is currently refusing.
 const throttleInterval = 5 * time.Millisecond
 
+// errLeft is returned by send when the visitor was sent home while still waiting
+// for the safety cap, before the request went out.
+var errLeft = errors.New("load: visitor left before sending")
+
 // send dispatches one request through the adapter, enforcing the safety guard
 // when present. A guard rejection (off-allowlist host, or the kill switch) is
 // returned as the step error rather than reaching the target.
-func (r *Runner) send(ctx context.Context, req RenderedRequest) (Response, error) {
+func (r *Runner) send(ctx context.Context, leave <-chan struct{}, req RenderedRequest) (Response, error) {
 	if r.guard == nil {
-		return r.adapter.Send(ctx, req)
+		return r.sendPatiently(ctx, req)
 	}
 	if err := r.guard.AllowHost(req.URL); err != nil {
 		return Response{}, err
 	}
-	if err := r.reserve(ctx); err != nil {
+	if err := r.reserve(ctx, leave); err != nil {
 		return Response{}, err
 	}
 	defer r.guard.Release()
-	resp, err := r.adapter.Send(ctx, req)
-	r.guard.ReportOutcome(err == nil && resp.StatusCode < 500)
+	req.Again = func(ctx context.Context) error { return granted(ctx, nil, r.guard.Again) }
+	resp, err := r.sendPatiently(ctx, req)
+	if !errors.Is(err, ErrNotSent) {
+		r.guard.ReportOutcome(err == nil && resp.StatusCode < 500)
+	}
 	return resp, err
 }
 
-// reserve blocks until the guard grants a rate token and a concurrency slot, so
-// the cap throttles offered load rather than dropping it. It returns on the kill
-// switch (a non-limit error) or when ctx is cancelled.
-func (r *Runner) reserve(ctx context.Context) error {
+// sendPatiently hands the request to the adapter, giving up after r.patience. The clock
+// stands still while our own cap holds the visitor up: that is not the target's fault.
+func (r *Runner) sendPatiently(ctx context.Context, req RenderedRequest) (Response, error) {
+	if r.patience <= 0 {
+		return r.adapter.Send(ctx, req)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var gaveUp atomic.Bool
+	left, since := r.patience, time.Now()
+	clock := time.AfterFunc(left, func() {
+		gaveUp.Store(true)
+		cancel()
+	})
+	defer clock.Stop()
+	if again := req.Again; again != nil {
+		req.Again = func(ctx context.Context) error {
+			if clock.Stop() {
+				left -= time.Since(since)
+				defer func() {
+					since = time.Now()
+					clock.Reset(left)
+				}()
+			}
+			return again(ctx)
+		}
+	}
+	resp, err := r.adapter.Send(ctx, req)
+	if err != nil && gaveUp.Load() {
+		err = fmt.Errorf("load: send: %w", context.DeadlineExceeded)
+	}
+	return resp, err
+}
+
+// reserve waits for the guard to let a request out, unless the visitor is sent home first.
+func (r *Runner) reserve(ctx context.Context, leave <-chan struct{}) error {
+	return granted(ctx, leave, r.guard.Reserve)
+}
+
+// granted asks the guard until it lets a request out, so that the cap throttles the offered
+// load rather than dropping it. It returns on the kill switch (a non-limit error), when
+// the visitor is sent home, or when ctx is cancelled.
+func granted(ctx context.Context, leave <-chan struct{}, ask func() error) error {
 	for {
-		err := r.guard.Reserve()
+		err := ask()
 		if err == nil {
 			return nil
 		}
@@ -268,24 +375,23 @@ func (r *Runner) reserve(ctx context.Context) error {
 		if !errors.As(err, &le) {
 			return err // killed, not a transient cap rejection
 		}
+		if left(leave) {
+			return errLeft
+		}
 		if !sleep(ctx, throttleInterval) {
 			return ctx.Err()
 		}
 	}
 }
 
-// maxConcurrentSessions bounds how many virtual-user sessions Run drives at once.
-// Run used to spawn one goroutine per user with no cap, so a closed pool of a few
-// hundred thousand users (the ~270k-per-node ceiling) meant a few hundred thousand
-// live goroutines and their stacks at once. A fixed worker pool of this size keeps
-// the goroutine (and stack) footprint flat regardless of pool size while still
-// running every user; a pool smaller than this just uses one goroutine per user.
-// It is sized to comfortably saturate the request path without the scheduler and
-// memory cost of an unbounded fan-out.
-const maxConcurrentSessions = 4096
+// MaxVisitors is how many visitors one machine has on their way at the same time. The
+// others of a larger crowd come as soon as somebody leaves. Each visitor needs a
+// connection of their own, and a machine has about 16,000 (macOS) to 28,000 (Linux) of
+// them for one server.
+const MaxVisitors = 10_000
 
 // Run executes the virtual users through a bounded worker pool: at most
-// maxConcurrentSessions sessions run concurrently rather than one goroutine per
+// MaxVisitors sessions run concurrently rather than one goroutine per
 // user, so a huge closed pool no longer spawns a goroutine (and stack) per user.
 // Each user walks the graph from start and calls the API bound to each visited
 // node. The run stops promptly when ctx is cancelled (the kill switch path).
@@ -328,7 +434,7 @@ func (r *Runner) Run(ctx context.Context, g domain.ScenarioGraph, start domain.I
 	// scheduling every user. No new dependency — the channel is the semaphore.
 	limit := r.maxConcurrency
 	if limit <= 0 {
-		limit = maxConcurrentSessions
+		limit = MaxVisitors
 	}
 	if len(users) < limit {
 		limit = len(users)
@@ -355,7 +461,9 @@ func (r *Runner) Run(ctx context.Context, g domain.ScenarioGraph, start domain.I
 			// node→template map so it is resolved exactly once for the whole
 			// run, and emits each result through emit.
 			userSeed := seed + int64(i)
-			r.runSession(ctx, g, nodeTmpl, start, maxSteps, u, userSeed, r.thinkFor(userSeed), emit)
+			r.runSession(ctx, Session{
+				Graph: g, Start: start, MaxSteps: maxSteps, User: u, Seed: userSeed, Think: r.thinkFor(userSeed),
+			}, nodeTmpl, emit)
 		}(i, users[i])
 	}
 
@@ -363,83 +471,105 @@ func (r *Runner) Run(ctx context.Context, g domain.ScenarioGraph, start domain.I
 	return results, nil
 }
 
-// RunSession drives a single virtual user through one journey: it walks the
-// graph from start (seeded by seed for reproducibility), and for every visited
-// node calls the API bound to it, pausing for think() between consecutive steps
-// when think is non-nil. It is the per-arrival unit the open-model workload
-// scheduler launches, and the per-user unit Run fans out — so the walk → render
-// → send → record logic lives in exactly one place.
+// Session is one visitor's walk through the journey.
+type Session struct {
+	Graph    domain.ScenarioGraph
+	Start    domain.ID
+	MaxSteps int
+	User     VirtualUser
+	// Seed fixes the walk, the inputs it asks for and, through Think, its pauses.
+	Seed  int64
+	Think ThinkFunc // nil = no pauses
+	// Leave, when closed, sends the visitor home after the request in flight: no
+	// further step, no waiting out a pause. Cancelling the context instead would
+	// abort that request and record it as a failure the target never had.
+	Leave <-chan struct{}
+}
+
+// Walk drives a single visitor through one journey: it walks the graph from the
+// start (seeded for reproducibility) and for every visited node calls the API
+// bound to it, pausing between consecutive steps when the session has a Think.
+// Each StepResult is handed to emit the moment its request finishes, so a caller
+// that stamps it with the current time records when it really happened, and a
+// live view sees a long visit while it is still going on. emit is called from
+// the calling goroutine only.
 //
-// The returned slice holds one StepResult per request (and a single error
-// StepResult if the walk itself fails); per-request failures are recorded rather
-// than aborting the session. The session stops promptly when ctx is cancelled.
-func (r *Runner) RunSession(ctx context.Context, g domain.ScenarioGraph, start domain.ID, maxSteps int, user VirtualUser, seed int64, think ThinkFunc) ([]StepResult, error) {
-	nodeTmpl, err := r.resolveNodeTemplates(g)
+// Per-request failures are results, not errors: the returned error means the
+// session could not start (an unknown API template). The walk stops promptly
+// when ctx is cancelled.
+func (r *Runner) Walk(ctx context.Context, s Session, emit func(StepResult)) error {
+	nodeTmpl, err := r.resolveNodeTemplates(s.Graph)
+	if err != nil {
+		return err
+	}
+	r.runSession(ctx, s, nodeTmpl, emit)
+	return nil
+}
+
+// Path returns the nodes a visitor with this seed walks, without sending
+// anything. It is the very walk Walk performs, so a caller can plan which visits
+// to play (to make sure every step is tried, say) before playing them.
+//
+// Deviation is injected here. A configured rate takes WalkWithDeviation with
+// Abandon and Explore both enabled — real users both leave mid-flow and wander
+// onto unlikely screens, and with both set the engine splits each deviation
+// 50:50 between the two (engine/deviation.go) — so the one rate yields a balanced
+// mix while dependency edges stay inviolable. Rate 0 takes the plain Walk, so an
+// undeviated session draws exactly the random sequence it always did.
+func (r *Runner) Path(g domain.ScenarioGraph, start domain.ID, maxSteps int, seed int64) ([]domain.ID, error) {
+	walker, err := engine.NewWalker(g, seed)
 	if err != nil {
 		return nil, err
 	}
-	// One arrival's results are bounded by its own walk length, so RunSession
-	// always materializes them for its caller (the open-model scheduler) via a
-	// local accumulator — independent of any Runner-wide ResultSink, which targets
-	// the closed Run fan-out.
-	var results []StepResult
-	r.runSession(ctx, g, nodeTmpl, start, maxSteps, user, seed, think, func(sr StepResult) {
-		results = append(results, sr)
-	})
-	return results, nil
-}
-
-// runSession is the shared session body used by both Run (fanned out per user)
-// and RunSession (one arrival). nodeTmpl is the already-resolved node→template
-// map, so callers driving many sessions resolve templates once rather than per
-// session. Each produced StepResult is handed to emit the moment it is known
-// (including the single error result when the walk itself fails) rather than
-// returned, so the caller chooses whether to accumulate them or stream them to a
-// sink. emit must not be nil; for one session it is called only from this
-// goroutine, but Run's shared emit is invoked from many sessions at once, so that
-// emit is responsible for its own concurrency-safety.
-func (r *Runner) runSession(ctx context.Context, g domain.ScenarioGraph, nodeTmpl map[domain.ID]domain.APITemplate, start domain.ID, maxSteps int, u VirtualUser, seed int64, think ThinkFunc, emit func(StepResult)) {
-	walker, err := engine.NewWalker(g, seed)
-	if err != nil {
-		emit(StepResult{UserID: u.ID, Err: err, Seed: seed})
-		return
-	}
-	// Deviation is injected at the walk. A configured rate takes WalkWithDeviation
-	// with Abandon and Explore both enabled — real users both leave mid-flow and
-	// wander onto unlikely screens, and with both set the engine splits each
-	// deviation 50:50 between the two (engine/deviation.go) — so the one rate
-	// yields a balanced mix while dependency edges stay inviolable. Rate 0 takes
-	// the plain Walk, so an undeviated session draws exactly the random sequence
-	// it always did.
-	var path []domain.ID
 	if r.deviation > 0 {
-		path, err = walker.WalkWithDeviation(start, maxSteps, engine.DeviationPolicy{
+		return walker.WalkWithDeviation(start, maxSteps, engine.DeviationPolicy{
 			Rate:    r.deviation,
 			Abandon: true,
 			Explore: true,
 		})
-	} else {
-		path, err = walker.Walk(start, maxSteps)
 	}
+	return walker.Walk(start, maxSteps)
+}
+
+// runSession is the shared session body used by both Run (fanned out per user)
+// and Walk (one visitor). nodeTmpl is the already-resolved node→template map, so
+// callers driving many sessions resolve templates once rather than per session.
+// Each produced StepResult is handed to emit the moment it is known (including
+// the single error result when the walk itself fails), so the caller chooses
+// whether to accumulate them or stream them to a sink. emit must not be nil; for
+// one session it is called only from this goroutine, but Run's shared emit is
+// invoked from many sessions at once, so that emit is responsible for its own
+// concurrency-safety.
+func (r *Runner) runSession(ctx context.Context, s Session, nodeTmpl map[domain.ID]domain.APITemplate, emit func(StepResult)) {
+	g, u, seed, think := s.Graph, s.User, s.Seed, s.Think
+	path, err := r.Path(g, s.Start, s.MaxSteps, seed)
 	if err != nil {
 		emit(StepResult{UserID: u.ID, Err: err, Seed: seed})
 		return
 	}
 
-	sent := false
+	begun := false
+	var inputs lazyRNG     // draws which seen path each step asks for
 	var prevNode domain.ID // the node the user came from; "" at the entry
 	sessionVars := copyVars(u.Vars)
+	if _, taken := sessionVars[VisitorVar]; !taken {
+		// An account goes by the name it was made under, whoever comes with it.
+		sessionVars[VisitorVar] = cmp.Or(u.cred().Visitor, r.visitorName(u.ID))
+	}
+	jar := newCookies(u.cred().Cookies)
+	outside := func(int, string) bool { return false }
+	if u.cred().Empty() {
+		outside = beforeLogin(path, nodeTmpl, g.Edges)
+	}
 	scenarioID := r.scenarioID
 	if scenarioID == "" {
 		scenarioID = g.ID
 	}
-	for stepIdx, nodeID := range path {
-		if ctx.Err() != nil {
-			break // cancelled (kill switch): stop this user's journey
+	onward := "" // where the server sent the visitor on to, which is where they go next
+	for i, nodeID := range path {
+		if ctx.Err() != nil || left(s.Leave) {
+			break // cancelled (kill switch) or sent home: stop this user's journey
 		}
-		// The journey up to and including this node — a reslice of the
-		// precomputed (immutable) walk, attached to failed results only.
-		walked := path[:stepIdx+1]
 		from := prevNode
 		prevNode = nodeID // advance even for pure-state nodes, so edges are correct
 		tmpl, ok := nodeTmpl[nodeID]
@@ -456,84 +586,144 @@ func (r *Runner) runSession(ctx context.Context, g domain.ScenarioGraph, nodeTmp
 		// Think time is the pause a real user takes between actions; apply it
 		// before each request after the first, and make it cancellable so the
 		// kill switch is not blocked by a pending pause.
-		if sent && think != nil {
-			if d := think(); d > 0 && !r.sleepFn(ctx, d) {
+		if begun && think != nil {
+			if d := think(); d > 0 && !r.pause(ctx, s.Leave, d) {
 				break
 			}
+		}
+		if p := r.pickers[tmpl.ID]; p != nil {
+			tmpl.Path = p.pick(inputs.rng(seed))
+		}
+		to := onward
+		onward = ""
+		if to != "" {
+			tmpl.Path = "" // it may need a value that nobody has, and is not needed itself
 		}
 		// Resolve the credential per step: u.cred() reads the live value from a
 		// holder when the user carries one (the login/refresh path, so a mid-run
 		// token rotation is visible on the next request), and otherwise returns the
 		// static u.Cred without touching any lock — the unchanged static path.
-		req, err := Render(tmpl, r.baseURL, u.cred(), sessionVars)
+		render := func() (RenderedRequest, error) {
+			req, err := Render(tmpl, r.baseURL, u.cred(), sessionVars)
+			req.URL = cmp.Or(to, req.URL)
+			req.Correlation = RequestCorrelation{RunID: r.runID, ScenarioID: scenarioID, NodeID: nodeID, SessionID: u.ID}
+			req.Jar, req.SkipTLSVerify = jar, r.skipTLSVerify
+			if tmpl.SomebodyElse {
+				req.Jar = newCookies(nil) // many servers would give the visitor's session to whoever logs in with it
+			}
+			req.Next, req.Whole = r.nextOf(path[i+1:], nodeTmpl), len(tmpl.Extract) > 0
+			return req, err
+		}
+		req, err := render()
 		if err != nil {
-			emit(StepResult{UserID: u.ID, NodeID: nodeID, Err: err, Seed: seed, Path: walked})
+			err = fmt.Errorf("%w: %w", errUnprepared, err)
+			emit(StepResult{UserID: u.ID, NodeID: nodeID, Err: err, URL: tmpl.Path, Seed: seed})
 			continue
 		}
-		req.Correlation = RequestCorrelation{
-			RunID:      r.runID,
-			ScenarioID: scenarioID,
-			NodeID:     nodeID,
-			SessionID:  u.ID,
-		}
-		resp, sErr := r.send(ctx, req)
-		// Mid-run auth recovery: a 401 with a refresher attached re-acquires the
-		// token and retries the request exactly ONCE. On a successful retry the
-		// original 401 is swallowed — only the retry is emitted, so a recovered
-		// session contributes exactly one (healthy) observation. When the refresh or
-		// the retry does not recover, the 401 is emitted ONCE carrying the
-		// auth-refresh class, which obs.failed() excuses from the error rate (expired
-		// auth is not a target defect). Reactive 401-only by design (no TTL/clock).
-		var authRefreshClass string
-		if sErr == nil && resp.StatusCode == http.StatusUnauthorized && u.Refresh != nil {
-			if err := u.Refresh(ctx); err != nil {
-				// Re-acquire failed (login endpoint down, etc.): keep the original 401
-				// but mark it auth-refresh so it does not inflate the error rate, and
-				// do not retry.
-				authRefreshClass = obs.ErrorClassAuthRefresh
-			} else {
-				// Re-render with the rotated credential and retry once.
-				retryReq, rErr := Render(tmpl, r.baseURL, u.cred(), sessionVars)
-				if rErr != nil {
-					sErr = rErr
-				} else {
-					retryReq.Correlation = req.Correlation
-					resp, sErr = r.send(ctx, retryReq)
-					if sErr == nil && resp.StatusCode == http.StatusUnauthorized {
-						// Refresh exhausted: the fresh token still 401s. Tag it so it is
-						// excused, rather than counted as a contract/threshold failure.
-						authRefreshClass = obs.ErrorClassAuthRefresh
-					}
-				}
+		url := r.pathOf(req.URL)
+		resp, sErr := r.send(ctx, s.Leave, req)
+		// A token that has run out is renewed, and the request goes out once more, as every
+		// client does it. Only the second answer counts then. When the login can't be renewed,
+		// or the server doesn't take the new one either, the visitor is stuck with the 401,
+		// and that is what the result has to say.
+		if sErr == nil && resp.StatusCode == http.StatusUnauthorized && !tmpl.SomebodyElse && u.Refresh != nil && u.Refresh(ctx) == nil {
+			jar.add(u.cred().Cookies)
+			if req, sErr = render(); sErr == nil {
+				resp, sErr = r.send(ctx, s.Leave, req)
 			}
 		}
-		if sErr == nil && len(tmpl.Extract) > 0 {
+		if errors.Is(sErr, errLeft) {
+			break
+		}
+		if sErr != nil && ctx.Err() != nil {
+			// We hung up, not the target: the run was stopped while the answer was
+			// on its way. What it would have been is unknown, so nothing is recorded.
+			break
+		}
+		if sErr == nil && resp.Login != "" && !outside(i, resp.Login) {
+			sErr = errLogin
+		}
+		// An error page has nothing to extract, and its status says what went wrong.
+		if sErr == nil && resp.StatusCode < 400 && len(tmpl.Extract) > 0 {
 			extracted, err := ExtractVariables(resp.Body, tmpl.Extract)
 			if err != nil {
-				sErr = err
+				sErr = fmt.Errorf("%w: %w", errIncomplete, err)
 			} else {
 				for k, v := range extracted {
 					sessionVars[k] = v
 				}
 			}
 		}
-		sr := StepResult{UserID: u.ID, NodeID: nodeID, Resp: resp, Err: sErr, Seed: seed, ErrorClass: authRefreshClass}
-		if sErr != nil || resp.StatusCode >= 400 {
-			sr.Path = walked // failed step: carry the journey for evidence
+		if sErr == nil {
+			onward = resp.Next
 		}
+		sr := StepResult{UserID: u.ID, NodeID: nodeID, Resp: resp, Err: sErr, URL: url, Sent: sent(req), Seed: seed}
 		emit(sr)
-		if r.eventSink != nil {
-			r.eventSink(StepEvent{
-				UserID:    u.ID,
-				From:      string(from),
-				To:        string(nodeID),
-				Status:    resp.StatusCode,
-				LatencyMs: resp.LatencyMs,
-				OK:        sErr == nil && resp.StatusCode < 400,
-			})
-		}
-		sent = true
+		r.show(sr, from)
+		begun = true
 	}
+}
+
+// sentBy makes the numbers differ from one process to the next, so that none of them gives
+// away what was in a body.
+var sentBy = maphash.MakeSeed()
+
+// sent is StepResult.Sent for a request.
+func sent(req RenderedRequest) uint64 {
+	var h maphash.Hash
+	h.SetSeed(sentBy)
+	h.WriteString(req.Method + " " + req.URL + "\n")
+	h.Write(req.Body)
+	return max(1, h.Sum64())
+}
+
+// pathOf cuts the target off an address.
+func (r *Runner) pathOf(url string) string {
+	return strings.TrimPrefix(url, strings.TrimRight(r.baseURL, "/"))
+}
+
+// nextOf returns a test for the first request on the rest of a path, see
+// RenderedRequest.Next. It is nil when there is none.
+func (r *Runner) nextOf(path []domain.ID, nodeTmpl map[domain.ID]domain.APITemplate) func(method, url string) bool {
+	for _, id := range path {
+		if t, ok := nodeTmpl[id]; ok {
+			return func(method, url string) bool {
+				path := r.pathOf(url)
+				return method == t.Method && path != url && isOneOf(t.Path, path)
+			}
+		}
+	}
+	return nil
+}
+
+// isOneOf reports whether a path is one of those a template stands for: /orders/7 is one of
+// /orders/{id}, and of /orders/{{.order}}.
+func isOneOf(pattern, path string) bool {
+	pattern, _, _ = strings.Cut(pattern, "?")
+	path, _, _ = strings.Cut(path, "?")
+	return slices.EqualFunc(strings.Split(pattern, "/"), strings.Split(path, "/"), func(want, got string) bool {
+		if strings.Contains(want, "{") {
+			return got != ""
+		}
+		plain, err := url.PathUnescape(got)
+		return want == got || err == nil && want == plain
+	})
+}
+
+// show tells the live view about a finished request. from is the step before it.
+func (r *Runner) show(sr StepResult, from domain.ID) {
+	if r.eventSink == nil || errors.Is(sr.Err, ErrNotSent) {
+		return
+	}
+	r.eventSink(StepEvent{
+		UserID:    sr.UserID,
+		From:      string(from),
+		To:        string(sr.NodeID),
+		Status:    sr.Resp.StatusCode,
+		LatencyMs: sr.Resp.LatencyMs,
+		OK:        !sr.Failed(),
+		More:      sr.Resp.More,
+	})
 }
 
 // thinkFor builds one closed-model user's think pacer from the Runner's
@@ -558,12 +748,67 @@ func (r *Runner) thinkFor(seed int64) ThinkFunc {
 	}
 }
 
+// VisitorVar is a variable every template may use: a name no other visitor has,
+// neither in this run nor in another one. A sign-up needs it, because the second
+// visitor with the same email address would be turned away.
+const VisitorVar = "visitor"
+
+// blank matches a place that is filled in with a variable.
+func blank(name string) *regexp.Regexp {
+	return regexp.MustCompile(`\{\{[^{}]*\.` + regexp.QuoteMeta(name) + `\b`)
+}
+
+var visitorIn, numberIn, subjectIn = blank(VisitorVar), blank("userIndex"), blank("subject")
+
+// uses reports whether a request is filled in with a variable.
+func uses(t domain.APITemplate, name string) bool {
+	in := blank(name).MatchString
+	return in(t.Path) || in(t.PayloadTemplate) || slices.ContainsFunc(slices.Collect(maps.Values(t.Headers)), in)
+}
+
+// visitorName is the name of a visitor. None has that of another in it, as user-11 has user-1: many
+// a search finds both.
+func (r *Runner) visitorName(id string) string {
+	if kind := strings.TrimRight(id, "0123456789"); kind != "" && kind != id {
+		id = id[len(kind):] + "-" + strings.TrimRight(kind, "-")
+	}
+	return strings.TrimPrefix(string(r.runID)+"-"+id, "-")
+}
+
 func copyVars(vars map[string]string) map[string]string {
 	out := make(map[string]string, len(vars))
 	for k, v := range vars {
 		out[k] = v
 	}
 	return out
+}
+
+// left reports whether the visitor has been sent home. A nil channel never is.
+func left(leave <-chan struct{}) bool {
+	select {
+	case <-leave:
+		return true
+	default:
+		return false
+	}
+}
+
+// pause waits out a think time, cut short by the context or by Leave. It reports
+// false when the visit should end.
+func (r *Runner) pause(ctx context.Context, leave <-chan struct{}, d time.Duration) bool {
+	if leave == nil {
+		return r.sleepFn(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-leave:
+		return false
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // sleep pauses for d or until ctx is done, whichever comes first. It reports
@@ -592,6 +837,7 @@ func (r *Runner) resolveNodeTemplates(g domain.ScenarioGraph) (map[domain.ID]dom
 		if !ok {
 			return nil, fmt.Errorf("load: node %q references unknown api template %q", n.ID, n.APITemplateID)
 		}
+		tmpl.ID = n.APITemplateID // what it is filed under counts, also when it doesn't say
 		out[n.ID] = tmpl
 	}
 	return out, nil

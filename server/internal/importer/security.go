@@ -3,9 +3,11 @@ package importer
 import (
 	"encoding/json"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/chordpli/tmula/server/internal/domain"
+	"github.com/chordpli/tmula/server/internal/mask"
 	"github.com/chordpli/tmula/server/internal/scenariofile"
 )
 
@@ -47,8 +49,7 @@ type derivedAuth struct {
 	headerValue string // the value template (e.g. "Bearer {{.token}}")
 	// queryParam, when set, appends "<name>={{.token|urlquery}}" to each secured
 	// operation's request path instead of injecting a header (the apiKey-in-query
-	// scheme). The template is space-free because parseRequest demands a two-field
-	// "METHOD /path" line.
+	// scheme).
 	queryParam string
 	// schemeNames are the scheme names this derivation covers, so a per-operation
 	// security requirement naming any of them marks that operation secured.
@@ -60,9 +61,9 @@ type derivedAuth struct {
 // operations. It is best-effort: a malformed or unsupported scheme yields a nil
 // derivation (no auth) rather than an error, so a partial spec still imports.
 //
-// ops is the already-flattened operation list, used only to discover a login
-// operation for the http-bearer case (the tokenUrl-less scheme).
-func deriveAuth(doc openAPIDoc, ops []apiOp) *derivedAuth {
+// ops is the already-flattened operation list, used to discover a login operation, and
+// base is the path that goes in front of theirs.
+func deriveAuth(doc openAPIDoc, base string, ops []apiOp) *derivedAuth {
 	schemes := doc.parseSecuritySchemes()
 	if len(schemes) == 0 {
 		return nil
@@ -82,10 +83,10 @@ func deriveAuth(doc openAPIDoc, ops []apiOp) *derivedAuth {
 	// a key the operator holds (self-issued JWT, the M1 case).
 	switch strings.ToLower(scheme.Type) {
 	case "oauth2":
-		return deriveOAuth2(name, scheme)
+		return deriveOAuth2(name, scheme, base, ops)
 	case "http":
 		if strings.EqualFold(scheme.Scheme, "bearer") {
-			return deriveHTTPBearer(name, ops)
+			return deriveHTTPBearer(name, base, ops)
 		}
 		if strings.EqualFold(scheme.Scheme, "basic") {
 			return deriveHTTPBasic(name)
@@ -238,9 +239,9 @@ func apiKeyIn(sc securityScheme) string {
 // the login endpoint; the grant is form-urlencoded with REPLACE_ME placeholders
 // for the secret(s). Password grants are per-user; clientCredentials are shared.
 // The token capture is left empty so E1 auto-detects the standardized access_token.
-func deriveOAuth2(name string, sc securityScheme) *derivedAuth {
+func deriveOAuth2(name string, sc securityScheme, base string, ops []apiOp) *derivedAuth {
 	flowName, flow := pickOAuth2Flow(sc.Flows)
-	tokenPath := requestPathOf(flow.TokenURL)
+	tokenPath := requestPathOf(flow.TokenURL, base, ops)
 	if tokenPath == "" {
 		return nil // no usable tokenUrl: cannot mint a token
 	}
@@ -264,7 +265,7 @@ func deriveOAuth2(name string, sc securityScheme) *derivedAuth {
 			ID:      "login",
 			Request: "POST " + tokenPath,
 			Headers: map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
-			Body:    body,
+			Body:    scenariofile.Payload(body),
 		}},
 		// Capture.Token is intentionally empty — E1 auto-detects the OAuth2 access_token.
 		Scope: scope,
@@ -281,13 +282,13 @@ func deriveOAuth2(name string, sc securityScheme) *derivedAuth {
 // login/token operation is discoverable in the flow (via the journeyStage login
 // classifier), a login block is built from that operation; otherwise a pool
 // placeholder is emitted (no endpoint is invented).
-func deriveHTTPBearer(name string, ops []apiOp) *derivedAuth {
+func deriveHTTPBearer(name, base string, ops []apiOp) *derivedAuth {
 	if op, ok := findLoginOp(ops); ok {
 		login := &scenariofile.AuthLogin{
 			Flow: []scenariofile.Step{{
 				ID:      "login",
-				Request: strings.ToUpper(op.method) + " " + op.path,
-				Body:    loginBodyFrom(op.op),
+				Request: strings.ToUpper(op.method) + " " + base + op.path,
+				Body:    scenariofile.Payload(loginBodyFrom(op.op)),
 			}},
 			// Capture.Token empty — auto-detect.
 		}
@@ -371,13 +372,19 @@ func (d *derivedAuth) secures(op operation, topLevel []securityRequirement) bool
 	return false
 }
 
-// findLoginOp returns the first operation the journeyStage classifier ranks as an
-// authentication step (login/oauth/token/session/register/...). It is the same
-// classifier the ordering uses, reused here to discover a login endpoint.
+// findLoginOp returns the operation that somebody can log in with. It takes a name and a
+// password, so it is a POST: GET /session only says who it is. Whoever signs up has no
+// account yet, and what renews or ends a login needs one first.
 func findLoginOp(ops []apiOp) (apiOp, bool) {
-	for _, o := range ops {
-		if journeyStage(o) == 0 {
-			return o, true
+	for _, words := range [][]string{
+		{"login", "signin", "sign-in", "sign_in", "logon", "authenticate"}, {"oauth", "/token", "session"},
+	} {
+		for _, o := range ops {
+			name := strings.ToLower(o.op.OperationID + " " + o.path)
+			if o.method == "post" && matchesAny(name, words...) && !matchesAny(name, "register", "signup", "sign-up", "sign_up") &&
+				!matchesAny(name, "refresh", "revoke", "logout", "signout", "sign-out", "{") {
+				return o, true
+			}
 		}
 	}
 	return apiOp{}, false
@@ -399,7 +406,7 @@ func loginBodyFrom(op operation) string {
 		return `{"username":"REPLACE_ME_USERNAME","password":"REPLACE_ME_PASSWORD"}`
 	}
 	for k := range obj {
-		if isPasswordField(k) {
+		if mask.IsPassword(k) {
 			obj[k] = json.RawMessage(`"REPLACE_ME_PASSWORD"`)
 		}
 	}
@@ -409,21 +416,13 @@ func loginBodyFrom(op operation) string {
 	return `{"username":"REPLACE_ME_USERNAME","password":"REPLACE_ME_PASSWORD"}`
 }
 
-// isPasswordField reports whether a requestBody field name looks like a secret
-// the user must fill (password/secret/pass/pwd).
-func isPasswordField(name string) bool {
-	n := strings.ToLower(name)
-	return strings.Contains(n, "password") || strings.Contains(n, "passwd") ||
-		n == "pass" || n == "pwd" || strings.Contains(n, "secret")
-}
-
 // pickOAuth2Flow chooses the flow to derive a token from, preferring a login-style
 // grant (password) over a machine grant (clientCredentials) over the redirect
 // grants (authorizationCode/implicit). It returns the canonical flow name and the
 // flow, or ok=false when no flow with a tokenUrl is present.
 func pickOAuth2Flow(flows map[string]oauth2Flow) (string, oauth2Flow) {
 	for _, pref := range []string{"password", "clientCredentials", "authorizationCode", "implicit"} {
-		if f, ok := flows[pref]; ok && requestPathOf(f.TokenURL) != "" {
+		if f, ok := flows[pref]; ok && requestPathOf(f.TokenURL, "", nil) != "" {
 			return pref, f
 		}
 	}
@@ -432,9 +431,10 @@ func pickOAuth2Flow(flows map[string]oauth2Flow) (string, oauth2Flow) {
 
 // requestPathOf reduces a tokenUrl (which may be absolute or a bare path) to a
 // usable request path. An absolute URL keeps only its path (the run targets the
-// scenario's base URL); a relative one is returned as-is. An empty or malformed
+// scenario's base URL). A relative one goes below base, the path of the server, if it is
+// one of the paths of the document or has no slash in front. An empty or malformed
 // value yields "".
-func requestPathOf(tokenURL string) string {
+func requestPathOf(tokenURL, base string, ops []apiOp) string {
 	tokenURL = strings.TrimSpace(tokenURL)
 	if tokenURL == "" {
 		return ""
@@ -446,7 +446,9 @@ func requestPathOf(tokenURL string) string {
 		return u.Path
 	}
 	if !strings.HasPrefix(tokenURL, "/") {
-		tokenURL = "/" + tokenURL
+		tokenURL = base + "/" + tokenURL
+	} else if slices.ContainsFunc(ops, func(o apiOp) bool { return o.path == tokenURL }) {
+		tokenURL = base + tokenURL
 	}
 	if !safeRequestPath(tokenURL) {
 		return ""

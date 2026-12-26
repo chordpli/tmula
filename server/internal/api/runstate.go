@@ -7,6 +7,7 @@ import (
 	"github.com/chordpli/tmula/server/internal/domain"
 	"github.com/chordpli/tmula/server/internal/obs"
 	"github.com/chordpli/tmula/server/internal/safety"
+	"github.com/chordpli/tmula/server/internal/verdict"
 )
 
 type runState struct {
@@ -14,55 +15,78 @@ type runState struct {
 	exec      domain.RunExecution
 	collector *obs.Collector
 	guard     *safety.Guard
-	// trace, when non-nil, buffers live per-request events for the traffic graph
-	// (set only for small runs that opted in). Its methods are concurrency-safe.
-	trace *traceBuf
-	// heat, when non-nil, aggregates per-edge traffic for the large-scale heatmap
-	// (set for any opted-in run). Its methods are concurrency-safe.
-	heat *heatAgg
-	// latency, when non-nil, aggregates request latencies into a time x latency
-	// grid for the latency heatmap (set for any opted-in run). Concurrency-safe.
-	latency  *latencyHeat
+	// live is what the run looks like at this moment, for the screen somebody is
+	// watching. Its methods are concurrency-safe.
+	live *liveView
+	// stalls knows when this computer itself stood still.
+	stalls stallWatch
+	// verdict is the answer: what broke first, at what load, load or bug. It is set
+	// once, when the run ends; nil while it runs, and for runs whose requests were
+	// aggregated on workers.
+	verdict *verdict.Analysis
+	// findings are what there is to fix, set together with the verdict.
+	findings []domain.Finding
+	journey  *Journey // set at the start, never changed
+	tidies   bool     // it deletes the accounts that it makes; set at the start as well
 	cancel   context.CancelFunc
 	done     chan struct{}
-	findings []domain.Finding
 	// serverMetrics / metricsErr hold the post-run Prometheus correlation for a
 	// run that opted in (RunSpec.Metrics): the fetched series, and the fetch
 	// problem when one occurred. Both are observability-only report extras.
 	serverMetrics []domain.MetricSeries
 	metricsErr    string
-	// finalStats holds stats produced directly by a run (the open model returns
-	// an aggregate rather than feeding the collector). When nil, the live
-	// collector snapshot is used instead.
-	finalStats *obs.Stats
 	// bootstrap, when non-nil, is the bootstrap-signup provider+teardown for a run
-	// whose credential pool provisions real accounts. It is built once in execute,
+	// whose credential pool provisions real accounts. It is built once in play,
 	// shared with the closed/open auth paths (so prewarm, the live auth, and
 	// teardown all act on the same cached identities), and its teardown is deferred
 	// for the whole run. Nil for every non-bootstrap run.
 	bootstrap *bootstrapAuth
-	// staticNotes are non-failing, observability-only run remarks that are NOT derived
-	// from the run's aggregate stats: a spec-derived setup fact set before the run is
-	// registered (a credential pool with fewer entries than virtual users), or a
-	// run-derived fact appended when the run finishes (open-model sessions skipped
-	// because they could not authenticate). The pre-registration write needs no lock
-	// (the run is not yet shared); the run-completion append takes rs.mu, the same lock
-	// report() reads them under. They are merged with the stats-derived notes in
-	// report(). Being non-persisted, they are a live-report extra: a report rebuilt from
-	// the store omits them, like serverMetrics.
-	staticNotes []string
+	// staticNotes are remarks on the run that cannot be derived from its stats: facts
+	// of the setup known before it is registered (a credential pool with fewer entries
+	// than there are users), and what an open run could not send, added at its end.
+	// Before the registration nobody shares the run; after it, mu guards them.
+	staticNotes []domain.Text
 }
 
-// stats returns the run's stats: the final aggregate if one was produced
-// directly (open model), otherwise a live snapshot of the collector.
-func (rs *runState) stats() obs.Stats {
+// conclude stores the answer of a run and what there is to fix. a is nil when there are
+// only totals to go by; more are problems that show in neither.
+func (rs *runState) conclude(spec RunSpec, a *verdict.Analysis, more ...domain.Finding) {
+	findings := verdict.Findings(rs.exec.ID, a, rs.collector.Snapshot(), spec.Limits)
 	rs.mu.Lock()
-	fs := rs.finalStats
+	rs.verdict, rs.findings = a, append(findings, more...)
 	rs.mu.Unlock()
-	if fs != nil {
-		return *fs
+}
+
+// note adds remarks to the report of a run that is under way.
+func (rs *runState) note(remarks ...domain.Text) {
+	rs.mu.Lock()
+	rs.staticNotes = append(rs.staticNotes, remarks...)
+	rs.mu.Unlock()
+}
+
+// look reads what the lock guards and reports whether the run was still going before that.
+// When it ends in between, whoever waits is told that it is going and asks again. The other
+// way round they would take a run without an answer for the last word.
+func (rs *runState) look(read func()) (going bool) {
+	going = rs.going()
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	read()
+	return going
+}
+
+// going reports whether the run has not come to its end yet. The status alone does not
+// tell: a run that was stopped has the final one at once.
+func (rs *runState) going() bool {
+	if rs.done == nil {
+		return false
 	}
-	return rs.collector.Snapshot()
+	select {
+	case <-rs.done:
+		return false
+	default:
+		return true
+	}
 }
 
 func (rs *runState) snapshotStatus() (domain.RunStatus, string) {
@@ -71,17 +95,10 @@ func (rs *runState) snapshotStatus() (domain.RunStatus, string) {
 	return rs.exec.Status, rs.exec.KillReason
 }
 
-// runStateTerminal reports whether a run has reached a terminal status and is
-// therefore safe to evict. It briefly takes rs.mu; callers already hold s.mu, and
-// no path holds rs.mu before acquiring s.mu, so the s.mu -> rs.mu order is safe.
-func runStateTerminal(rs *runState) bool {
+// plan is the id of what the run plays. Callers may hold s.mu, since nobody takes that one
+// while holding rs.mu.
+func (rs *runState) plan() domain.ID {
 	rs.mu.Lock()
-	st := rs.exec.Status
-	rs.mu.Unlock()
-	switch st {
-	case domain.RunCompleted, domain.RunKilled, domain.RunFailed:
-		return true
-	default:
-		return false
-	}
+	defer rs.mu.Unlock()
+	return rs.exec.ExperimentID
 }

@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -190,6 +192,39 @@ func TestNewRefreshTokenFuncCarriesForwardRefresh(t *testing.T) {
 	}
 	if got.Refresh != "refresh-1" {
 		t.Errorf("refresh token = %q, want refresh-1 carried forward (response omitted refresh_token)", got.Refresh)
+	}
+}
+
+// TestARefreshGoesOnWithTheCookies: the server knows by a cookie whose login is to be renewed.
+// The new one takes the place of the old one, and the other cookies of the login stay.
+func TestARefreshGoesOnWithTheCookies(t *testing.T) {
+	var came []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		came = append(came, r.Header.Get("Cookie"))
+		http.SetCookie(w, &http.Cookie{Name: "sid", Value: fmt.Sprintf("s%d", len(came)+1), Path: "/", HttpOnly: true})
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+
+	refreshTmpl, _ := deriveRefreshTemplate(oauthLoginFlow())
+	runner := load.NewRunner(load.NewRESTAdapter(2*time.Second), srv.URL, map[domain.ID]domain.APITemplate{refreshTmpl.ID: refreshTmpl}, load.WithGuard(guardFor(t, srv.URL)))
+	rf := NewRefreshTokenFunc(runner, refreshTmpl, 1)
+	at, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred := domain.Credential{Secret: "s1", Refresh: "r1", InCookie: true,
+		Cookies: []domain.SetCookies{{From: at, Set: []*http.Cookie{{Name: "sid", Value: "s1", Path: "/"}, {Name: "device", Value: "d1", Path: "/"}}}}}
+	for want := 2; want <= 3; want++ {
+		if cred, err = rf(context.Background(), 0, cred); err != nil {
+			t.Fatal(err)
+		}
+		if cred.Secret != fmt.Sprintf("s%d", want) || !cred.InCookie {
+			t.Errorf("the token is %q, in a cookie: %v, want s%d", cred.Secret, cred.InCookie, want)
+		}
+	}
+	if got := strings.Join(came, " | "); got != "sid=s1; device=d1 | device=d1; sid=s2" && got != "sid=s1; device=d1 | sid=s2; device=d1" {
+		t.Errorf("the server got %s", got)
 	}
 }
 

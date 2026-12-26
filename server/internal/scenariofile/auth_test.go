@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -60,7 +61,7 @@ func TestExpandAuthPool(t *testing.T) {
 	if spec.Experiment.Params.AuthStrategy != domain.CredPool {
 		t.Errorf("experiment auth strategy = %q, want %q", spec.Experiment.Params.AuthStrategy, domain.CredPool)
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("expanded authenticated spec failed validation: %v", err)
 	}
 }
@@ -125,7 +126,7 @@ func TestExpandAuthLogin(t *testing.T) {
 	if spec.Experiment.Params.AuthStrategy != domain.CredLogin {
 		t.Errorf("experiment auth strategy = %q, want login", spec.Experiment.Params.AuthStrategy)
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("expanded login spec failed validation: %v", err)
 	}
 }
@@ -165,7 +166,7 @@ func TestExpandAuthLoginAutoDetect(t *testing.T) {
 	if spec.LoginFlow.TokenVar != "" {
 		t.Errorf("login flow token var = %q, want empty (auto-detect)", spec.LoginFlow.TokenVar)
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("login spec with auto-detect capture failed validation: %v", err)
 	}
 }
@@ -280,7 +281,7 @@ func TestExpandAuthLoginUsers(t *testing.T) {
 	if spec.LoginFlow == nil {
 		t.Fatal("expanded login spec carries no login flow")
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("multi-user login spec failed validation: %v", err)
 	}
 	// The passwords (in auth.users.token) never serialize out of the expanded spec.
@@ -315,7 +316,7 @@ func TestExpandAuthLoginNoUsersUnchanged(t *testing.T) {
 	if len(spec.CredentialPool.Entries) != 0 {
 		t.Errorf("a login block with no users should carry no entries, got %d", len(spec.CredentialPool.Entries))
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("single-identity login spec failed validation: %v", err)
 	}
 }
@@ -367,7 +368,7 @@ auth:
 	if len(pool.Entries) != 2 || pool.Entries[0].Subject != "alice" || pool.Entries[0].Secret != "pw-a" {
 		t.Fatalf("login source did not resolve into login-input rows: %+v", pool.Entries)
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("login-source spec failed validation: %v", err)
 	}
 }
@@ -496,7 +497,7 @@ auth:
 		t.Errorf("entry[1] = %+v, want bob/tok-bob", pool.Entries[1])
 	}
 	// The resolved pool matches what an equivalent literal users block produces.
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("resolved authenticated spec failed validation: %v", err)
 	}
 	// The secret never serializes out of the resolved spec.
@@ -550,11 +551,10 @@ auth:
 	}
 }
 
-// TestExpandAuthSourceWrapAroundDeterminism is the critic's reproduce-determinism
-// guard: a file source with N rows, driven by a pool provider over K>N users,
-// hands out exactly entries[i%N] — identical to the equivalent inline users
-// block. It asserts the assignment for i<N AND i>=N, so the wrap-around (the
-// part reproduce relies on) is pinned, not just the first lap.
+// TestExpandAuthSourceWrapAroundDeterminism: a file source with N rows, driven by a pool
+// provider over K>N users, hands out exactly entries[i%N] — identical to the equivalent
+// inline users block. It asserts the assignment for i<N AND i>=N, so the wrap-around is
+// pinned, not just the first lap.
 func TestExpandAuthSourceWrapAroundDeterminism(t *testing.T) {
 	const csv = "subject,token\nu0,tok-0\nu1,tok-1\nu2,tok-2\n"
 	dir := t.TempDir()
@@ -609,7 +609,7 @@ auth:
 			t.Fatalf("inline Acquire(%d): %v", i, err)
 		}
 		// Identical to the inline pool...
-		if sc != ic {
+		if !reflect.DeepEqual(sc, ic) {
 			t.Errorf("Acquire(%d): source=%+v inline=%+v differ", i, sc, ic)
 		}
 		// ...and exactly entries[i%N], for i<N and i>=N alike.
@@ -668,6 +668,52 @@ auth:
 	}
 	if spec.CredentialPool.Entries[0].Secret != "tok-x" || spec.CredentialPool.Entries[1].Secret != "tok-y" {
 		t.Errorf("env entries = %+v, want tok-x/tok-y", spec.CredentialPool.Entries)
+	}
+}
+
+// The guides say source: { env: TOKEN }, and that has to be enough, on this machine as well
+// as for the workers, who get only the name of the variable.
+func TestASourceNeedsNoFormat(t *testing.T) {
+	dir := t.TempDir()
+	const table = "subject,token\nkim,tok-1\n"
+	for name, text := range map[string]string{
+		"rows.csv": table, "rows.jsonl": `{"subject":"kim","token":"tok-1"}` + "\n", "rows.txt": "tok-1\n", "accounts": table,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("TMULA_TEST_AUTH", "tok-1\n")
+	const page = "target: http://localhost:9000\nflow: [{ id: a, request: GET /a }]\nauth:\n"
+	const login = "  strategy: login\n  login: { flow: [{ id: in, request: POST /login }] }\n"
+	for source, format := range map[string]string{
+		"  source: { env: TMULA_TEST_AUTH }":                    "tokens",
+		"  source: { file: rows.txt }":                          "tokens",
+		"  source: { file: rows.csv }":                          "csv",
+		"  source: { file: rows.jsonl }":                        "jsonl",
+		login + "  source: { file: accounts }":                  "", // it takes a name to log in
+		login + "  source: { file: rows.jsonl }":                "",
+		"  source: { file: accounts, format: csv }":             "csv",
+		login + "  source: { file: rows.jsonl, format: jsonl }": "",
+	} {
+		s, err := Parse([]byte(page + source))
+		if err != nil {
+			t.Fatalf("%s: %v", source, err)
+		}
+		spec, err := ExpandFrom(s, dir)
+		if err != nil {
+			t.Errorf("%s: %v", source, err)
+			continue
+		}
+		if rows := spec.CredentialPool.Entries; len(rows) != 1 || rows[0].Secret != "tok-1" {
+			t.Errorf("%s: %+v", source, rows)
+		}
+		if format == "" {
+			continue // logins are not for workers
+		}
+		if spec, err = ExpandRef(s, dir); err != nil || spec.CredentialPool.Source.Format != format {
+			t.Errorf("%s: the workers get %+v, %v", source, spec.CredentialPool, err)
+		}
 	}
 }
 

@@ -1,11 +1,13 @@
 package importer
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/chordpli/tmula/server/internal/domain"
 	"github.com/chordpli/tmula/server/internal/scenariofile"
 )
 
@@ -29,7 +31,7 @@ func TestExampleImportFilesParse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read har example: %v", err)
 	}
-	if sc, err := FromHAR(har); err != nil {
+	if sc, err := FromHAR(har, ""); err != nil {
 		t.Fatalf("import har example: %v", err)
 	} else if len(sc.Flow) < 5 {
 		t.Errorf("har example flow = %d steps, want >= 5", len(sc.Flow))
@@ -88,7 +90,7 @@ func TestFromOpenAPIv3(t *testing.T) {
 	if post.ID != "createUser" {
 		t.Errorf("post id = %q, want createUser (from operationId)", post.ID)
 	}
-	if !strings.Contains(post.Body, "alice") {
+	if !strings.Contains(string(post.Body), "alice") {
 		t.Errorf("post body = %q, want the example with alice", post.Body)
 	}
 
@@ -112,11 +114,70 @@ paths:
 	if err != nil {
 		t.Fatalf("FromOpenAPI: %v", err)
 	}
-	if s.Target != "https://api.example.com/v1" {
-		t.Errorf("target = %q, want https://api.example.com/v1", s.Target)
+	if s.Target != "https://api.example.com" {
+		t.Errorf("target = %q, want https://api.example.com", s.Target)
 	}
-	if len(s.Flow) != 1 || s.Flow[0].Request != "GET /ping" {
-		t.Errorf("flow = %+v", s.Flow)
+	if len(s.Flow) != 1 || s.Flow[0].Request != "GET /v1/ping" {
+		t.Errorf("flow = %+v, want the basePath in front of the step", s.Flow)
+	}
+}
+
+// The path of the server is in the steps and not in the target: most people test another
+// server than the one in the document, and it serves the API below the same path.
+func TestPathsGoBelowThatOfTheServer(t *testing.T) {
+	for where, want := range map[string][2]string{
+		`servers: [{url: /api/v3}]`: {"", "GET /api/v3/pets"},
+		`servers: [{url: api/v3/}]`: {"", "GET /api/v3/pets"},
+		`servers: [{url: /}]`:       {"", "GET /pets"},
+		`servers: [{url: "https://pets.example/api/v3/"}, {url: "https://b.example/v4"}]`:                     {"https://pets.example", "GET /api/v3/pets"},
+		`servers: [{url: "https://pets.example"}]`:                                                            {"https://pets.example", "GET /pets"},
+		`servers: [{url: "localhost:3000/api"}]`:                                                              {"http://localhost:3000", "GET /api/pets"},
+		`servers: [{url: "127.0.0.1:3000/api"}]`:                                                              {"http://127.0.0.1:3000", "GET /api/pets"},
+		`servers: [{url: "http://a.example:{port}/{v}", variables: {port: {default: 81}, v: {default: v2}}}]`: {"http://a.example:81", "GET /v2/pets"},
+		`servers: [{url: "https://{region}.example/v1", variables: {region: {enum: [eu, us], default: us}}}]`: {"https://us.example", "GET /v1/pets"},
+		"basePath: /v2":                                    {"", "GET /v2/pets"},
+		"host: pets.example\nbasePath: v2/":                {"https://pets.example", "GET /v2/pets"},
+		"host: pets.example\nschemes: [http]\nbasePath: /": {"http://pets.example", "GET /pets"},
+		"info: {}": {"", "GET /pets"},
+	} {
+		s, err := FromOpenAPI([]byte(where + "\npaths:\n  /pets: { get: {} }\n"))
+		if err != nil {
+			t.Errorf("%s: %v", where, err)
+			continue
+		}
+		if got := [2]string{s.Target, s.Flow[0].Request}; got != want {
+			t.Errorf("%s: %q, want %q", where, got, want)
+		}
+		if s.Flow[0].ID != "get_pets" {
+			t.Errorf("%s: the step is called %s, want the short name", where, s.Flow[0].ID)
+		}
+	}
+}
+
+// Signing in is a request to the same server.
+func TestLoginGoesBelowThePathOfTheServer(t *testing.T) {
+	const doc = `
+servers: [{url: "http://shop.test/api"}]
+security: [{auth: []}]
+components: {securitySchemes: {auth: {%s}}}
+paths:
+  /login: {post: {security: []}}
+  /register: {post: {security: []}}
+`
+	for scheme, want := range map[string]string{
+		"type: http, scheme: bearer":                                                   "POST /api/login",
+		"type: oauth2, flows: {password: {tokenUrl: /login}}":                          "POST /api/login",
+		"type: oauth2, flows: {password: {tokenUrl: token}}":                           "POST /api/token",
+		"type: oauth2, flows: {password: {tokenUrl: /oauth/token}}":                    "POST /oauth/token",
+		`type: oauth2, flows: {password: {tokenUrl: "https://shop.test/oauth/token"}}`: "POST /oauth/token",
+	} {
+		s, err := FromOpenAPI([]byte(fmt.Sprintf(doc, scheme)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := s.Auth.Login.Flow[0].Request; got != want {
+			t.Errorf("%s: visitors sign in with %s, want %s", scheme, got, want)
+		}
 	}
 }
 
@@ -126,7 +187,7 @@ func TestFromHAR(t *testing.T) {
     {"request":{"method":"POST","url":"http://app.test/login","postData":{"text":"{\"u\":\"a\"}"}}},
     {"request":{"method":"GET","url":"http://cdn.other/asset.js"}}
   ]}}`
-	s, err := FromHAR([]byte(har))
+	s, err := FromHAR([]byte(har), "")
 	if err != nil {
 		t.Fatalf("FromHAR: %v", err)
 	}
@@ -141,6 +202,25 @@ func TestFromHAR(t *testing.T) {
 	}
 	if s.Flow[1].Body != `{"u":"a"}` {
 		t.Errorf("login body = %q", s.Flow[1].Body)
+	}
+}
+
+// The body of a step has one name in a file, whatever form the journey is written in.
+func TestMarshalCallsABodyBody(t *testing.T) {
+	doc, err := Marshal(scenariofile.Scenario{
+		Target:    "http://svc.test",
+		Graph:     &domain.ScenarioGraph{Nodes: []domain.Node{{ID: "pay", APITemplateID: "t_pay"}}},
+		Templates: map[domain.ID]domain.APITemplate{"t_pay": {Method: "POST", Path: "/pay", PayloadTemplate: `{"id":7}`}},
+		Start:     "pay",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), `body: '{"id":7}'`) || strings.Contains(string(doc), "payloadTemplate") {
+		t.Errorf("written as\n%s", doc)
+	}
+	if sc, err := scenariofile.Parse(doc); err != nil || sc.Templates["t_pay"].PayloadTemplate != `{"id":7}` {
+		t.Errorf("read back as %+v, %v", sc.Templates, err)
 	}
 }
 
@@ -291,7 +371,7 @@ func TestHARStepIDIncludesQuery(t *testing.T) {
     {"request":{"method":"GET","url":"http://h/search?q=1"}},
     {"request":{"method":"GET","url":"http://h/search?q=2"}}
   ]}}`
-	s, err := FromHAR([]byte(har))
+	s, err := FromHAR([]byte(har), "")
 	if err != nil {
 		t.Fatalf("FromHAR: %v", err)
 	}
@@ -329,53 +409,8 @@ func TestImportRejectsEmpty(t *testing.T) {
 	if _, err := FromOpenAPI([]byte(`openapi: 3.0.0`)); err == nil {
 		t.Error("openapi with no paths should error")
 	}
-	if _, err := FromHAR([]byte(`{"log":{"entries":[]}}`)); err == nil {
+	if _, err := FromHAR([]byte(`{"log":{"entries":[]}}`), ""); err == nil {
 		t.Error("har with no entries should error")
-	}
-}
-
-// TestHARDropsNewlineInPath covers a HAR URL whose percent-encoded control char
-// (%0a) decodes into a real newline in the path. Such a step would produce a
-// malformed "METHOD /path" request line, so it must be dropped while the clean
-// entry survives and the result still expands.
-func TestHARDropsNewlineInPath(t *testing.T) {
-	const har = `{"log":{"entries":[
-	    {"request":{"method":"GET","url":"http://app.test/ok"}},
-	    {"request":{"method":"GET","url":"http://app.test/bad%0apath"}}
-	  ]}}`
-	s, err := FromHAR([]byte(har))
-	if err != nil {
-		t.Fatalf("FromHAR: %v", err)
-	}
-	if len(s.Flow) != 1 {
-		t.Fatalf("flow = %d steps, want 1 (newline-in-path dropped): %+v", len(s.Flow), s.Flow)
-	}
-	if s.Flow[0].Request != "GET /ok" {
-		t.Errorf("kept step = %q, want GET /ok", s.Flow[0].Request)
-	}
-	if strings.ContainsAny(s.Flow[0].Request, "\r\n\t") {
-		t.Errorf("request line carries a control char: %q", s.Flow[0].Request)
-	}
-	// The sanitized scenario must still expand into a runnable spec.
-	if _, err := scenariofile.Expand(s); err != nil {
-		t.Errorf("expand sanitized scenario: %v", err)
-	}
-}
-
-// TestHARDropsSpaceInPath covers a HAR URL with a literal space in the path,
-// which would split the request line into too many fields. The clean entry is
-// kept.
-func TestHARDropsSpaceInPath(t *testing.T) {
-	const har = `{"log":{"entries":[
-	    {"request":{"method":"GET","url":"http://app.test/clean"}},
-	    {"request":{"method":"GET","url":"http://app.test/has space"}}
-	  ]}}`
-	s, err := FromHAR([]byte(har))
-	if err != nil {
-		t.Fatalf("FromHAR: %v", err)
-	}
-	if len(s.Flow) != 1 || s.Flow[0].Request != "GET /clean" {
-		t.Fatalf("flow = %+v, want only GET /clean (space-in-path dropped)", s.Flow)
 	}
 }
 
@@ -417,5 +452,80 @@ paths:
 `
 	if _, err := FromOpenAPI([]byte(doc)); err == nil {
 		t.Error("openapi whose only path is malformed should error (no usable operations)")
+	}
+}
+
+// The document says which ids exist, if it has examples. What it does not say cannot be
+// asked for, and a test must not delete anything unasked: both wait for the user.
+func TestAddressesOfADocumentAreFilledIn(t *testing.T) {
+	const doc = `
+openapi: 3.0.0
+servers: [{url: "http://api.test"}]
+components:
+  parameters:
+    Item: {name: itemId, in: path, required: true, schema: {type: integer, example: 7}}
+paths:
+  /items/{itemId}:
+    parameters: [{$ref: "#/components/parameters/Item"}]
+    get: {operationId: item}
+    delete: {operationId: removeItem}
+    post: {operationId: deleteItemLater}
+  /shops/{shop}/hours:
+    get:
+      operationId: hours
+      parameters:
+        - {name: shop, in: path, required: true, examples: {b: {value: "x"}, a: {value: "Seoul / 1"}}}
+        - {name: day, in: query, required: true, schema: {type: string, enum: [mon, tue]}}
+        - {name: page, in: query, schema: {type: integer, default: 3}}
+  /orders/{orderId}:
+    get:
+      operationId: order
+      parameters: [{name: orderId, in: path, required: true, schema: {type: string}}]
+  /slots:
+    get:
+      operationId: slots
+      parameters:
+        - {name: date, in: query, required: true, schema: {type: string}}
+        - {name: party, in: query, required: true, schema: {type: integer, example: 2}}
+        - {name: note, in: query, schema: {type: string}}
+  /me/withdraw:
+    post: {operationId: goodbye}
+  /members/7/status:
+    post: {operationId: withdrawMember}
+`
+	s, err := FromOpenAPI([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, step := range s.Flow {
+		got[step.ID] = step.Request
+	}
+	want := map[string]string{
+		"item": "GET /items/7", "removeItem": "DELETE /items/7", "deleteItemLater": "POST /items/7",
+		"hours": "GET /shops/Seoul%20%2F%201/hours?day=mon", "order": "GET /orders/{orderId}",
+		"slots":   "GET /slots?party=2&date={date}",                                // it was sent without a date, and nobody knew
+		"goodbye": "POST /me/withdraw", "withdrawMember": "POST /members/7/status", // the account of whoever's login was pasted was gone
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("steps:\n%v\nwant\n%v", got, want)
+	}
+	left := map[domain.ID]bool{}
+	for _, id := range s.Skip {
+		left[id] = true
+	}
+	if len(left) != 6 || !left["removeItem"] || !left["deleteItemLater"] || !left["order"] || !left["slots"] || !left["goodbye"] || !left["withdrawMember"] {
+		t.Errorf("left out: %v, want removeItem, deleteItemLater, order, slots, goodbye and withdrawMember", s.Skip)
+	}
+
+	old, err := FromOpenAPI([]byte(`
+swagger: "2.0"
+host: api.test
+parameters: {Item: {name: itemId, in: path, type: integer, x-example: 42}}
+paths:
+  /items/{itemId}: {get: {parameters: [{$ref: "#/parameters/Item"}]}}
+`))
+	if err != nil || old.Flow[0].Request != "GET /items/42" || len(old.Skip) > 0 {
+		t.Errorf("Swagger 2: %+v, %v", old, err)
 	}
 }

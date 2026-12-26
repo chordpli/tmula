@@ -3,7 +3,6 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -156,9 +155,7 @@ func TestSessionCookieReloginOnExpiry(t *testing.T) {
 	if minted < 2 {
 		t.Errorf("sessions minted = %d, want >= 2 (a mid-run 401 must trigger a re-login)", minted)
 	}
-	for _, f := range rep.Findings {
-		if f.Category == domain.FindingThreshold && strings.Contains(f.EvidenceRef, "error-rate") {
-			t.Errorf("session re-login recovery surfaced an error-rate finding: %+v", f)
-		}
+	if rep.Stats.Errors > 0 || len(rep.Findings) > 0 {
+		t.Errorf("the target is fine, but there are %d errors and it says %+v", rep.Stats.Errors, rep.Findings)
 	}
 }

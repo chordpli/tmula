@@ -78,16 +78,45 @@ func TestRunMeasuresCapacity(t *testing.T) {
 	if res.DurationMs <= 0 {
 		t.Errorf("DurationMs = %v, want > 0", res.DurationMs)
 	}
-	// A clean run against a deterministic SUT issues exactly the expected count.
-	if res.TrackingErrorPct != 0 {
-		t.Errorf("TrackingErrorPct = %v, want 0", res.TrackingErrorPct)
-	}
 	// Percentiles must be populated (the SUT sleeps ~1ms, so latency > 0).
 	if res.P50 <= 0 || res.P95 <= 0 || res.P99 <= 0 {
 		t.Errorf("latency percentiles not populated: p50=%v p95=%v p99=%v", res.P50, res.P95, res.P99)
 	}
 	if res.P99 < res.P50 {
 		t.Errorf("p99 (%v) should be >= p50 (%v)", res.P99, res.P50)
+	}
+}
+
+// TestUsersGoOnForTheWholeTime: whoever is through starts again until the time is up, and
+// a cancelled run keeps what it has measured so far.
+func TestUsersGoOnForTheWholeTime(t *testing.T) {
+	srv := okServer(5 * time.Millisecond)
+	defer srv.Close()
+	graph, templates := twoNodeGraph()
+	opts := Options{
+		BaseURL: srv.URL, Graph: graph, Templates: templates, Start: "a",
+		Users: 4, MaxSteps: 2, Timeout: time.Second, Seed: 1,
+	}
+
+	once, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.For = 300 * time.Millisecond
+	long, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if long.DurationMs < 300 || long.TotalRequests < 5*once.TotalRequests {
+		t.Errorf("in %.0f ms there were %d requests, one visit each made %d", long.DurationMs, long.TotalRequests, once.TotalRequests)
+	}
+
+	opts.For = time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	cut, err := Run(ctx, opts)
+	if err != nil || cut.TotalRequests <= once.TotalRequests {
+		t.Errorf("a run cut short has %d requests, %v", cut.TotalRequests, err)
 	}
 }
 
@@ -126,31 +155,6 @@ func TestRunSetupErrorPropagates(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected setup error for unknown template")
-	}
-}
-
-func TestTrackingErrorPct(t *testing.T) {
-	cases := []struct {
-		name     string
-		achieved int
-		expected int
-		want     float64
-	}{
-		{"perfect tracking", 200, 200, 0},
-		{"under by 10pct", 180, 200, 10},
-		{"over by 5pct", 210, 200, 5},
-		{"half dropped", 100, 200, 50},
-		{"nothing expected nothing done", 0, 0, 0},
-		{"unexpected with no baseline", 7, 0, 100},
-		{"single request perfect", 1, 1, 0},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := TrackingErrorPct(tc.achieved, tc.expected)
-			if got != tc.want {
-				t.Errorf("TrackingErrorPct(%d, %d) = %v, want %v", tc.achieved, tc.expected, got, tc.want)
-			}
-		})
 	}
 }
 

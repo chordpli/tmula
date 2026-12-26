@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"sort"
 	"sync"
 
 	"github.com/chordpli/tmula/server/internal/domain"
@@ -23,6 +25,15 @@ type Store interface {
 
 	SaveRun(domain.RunExecution) error
 	GetRun(id domain.ID) (domain.RunExecution, error)
+	// ListRuns returns the latest runs, newest first, at most limit of them.
+	ListRuns(limit int) ([]domain.RunExecution, error)
+
+	// SaveDoc keeps a JSON document about a run under a name: its verdict, the spec
+	// it played. The store does not look inside, so a new kind of document needs no
+	// change here.
+	SaveDoc(runID domain.ID, name string, doc any) error
+	// Doc loads such a document into out, or returns ErrNotFound.
+	Doc(runID domain.ID, name string, out any) error
 
 	// SaveStats stores the final aggregate stats for a run. They are what a report
 	// rebuilt from the store (after the live run state is evicted or the process
@@ -32,15 +43,6 @@ type Store interface {
 	// Stats returns the persisted aggregate for a run or ErrNotFound when none was
 	// saved (e.g. a run that never reached a terminal state).
 	Stats(runID domain.ID) (obs.Stats, error)
-
-	AppendMetric(domain.MetricSample) error
-	// AppendMetrics appends a batch of samples in one call. High-frequency runs
-	// emit thousands of samples per second; batching lets a backend persist a
-	// whole batch in a single round-trip instead of one insert per sample. An
-	// empty batch is a no-op. Either every sample in the batch is stored or, on
-	// error, none are.
-	AppendMetrics(ms []domain.MetricSample) error
-	Metrics(runID domain.ID) ([]domain.MetricSample, error)
 
 	SaveFindings(runID domain.ID, findings []domain.Finding) error
 	Findings(runID domain.ID) ([]domain.Finding, error)
@@ -53,8 +55,8 @@ type MemStore struct {
 	experiments map[domain.ID]domain.Experiment
 	runs        map[domain.ID]domain.RunExecution
 	stats       map[domain.ID]obs.Stats
-	metrics     map[domain.ID][]domain.MetricSample
 	findings    map[domain.ID][]domain.Finding
+	docs        map[domain.ID]map[string]json.RawMessage
 }
 
 // NewMemStore returns an empty in-memory store.
@@ -63,8 +65,8 @@ func NewMemStore() *MemStore {
 		experiments: make(map[domain.ID]domain.Experiment),
 		runs:        make(map[domain.ID]domain.RunExecution),
 		stats:       make(map[domain.ID]obs.Stats),
-		metrics:     make(map[domain.ID][]domain.MetricSample),
 		findings:    make(map[domain.ID][]domain.Finding),
+		docs:        make(map[domain.ID]map[string]json.RawMessage),
 	}
 }
 
@@ -115,6 +117,58 @@ func (s *MemStore) GetRun(id domain.ID) (domain.RunExecution, error) {
 	return r, nil
 }
 
+// ListRuns returns the latest runs, newest first.
+func (s *MemStore) ListRuns(limit int) ([]domain.RunExecution, error) {
+	s.mu.RLock()
+	out := make([]domain.RunExecution, 0, len(s.runs))
+	for _, r := range s.runs {
+		out = append(out, r)
+	}
+	s.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].StartedAt.Equal(out[j].StartedAt) {
+			return out[i].StartedAt.After(out[j].StartedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if limit >= 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// SaveDoc stores or replaces a named document about a run.
+func (s *MemStore) SaveDoc(runID domain.ID, name string, doc any) error {
+	if runID == "" || name == "" {
+		return fmt.Errorf("store: a document needs a run id and a name")
+	}
+	body, err := json.Marshal(doc)
+	if err != nil {
+		return fmt.Errorf("store: marshal %s of run %q: %w", name, runID, err)
+	}
+	s.mu.Lock()
+	if s.docs[runID] == nil {
+		s.docs[runID] = make(map[string]json.RawMessage)
+	}
+	s.docs[runID][name] = body
+	s.mu.Unlock()
+	return nil
+}
+
+// Doc loads a named document about a run into out, or returns ErrNotFound.
+func (s *MemStore) Doc(runID domain.ID, name string, out any) error {
+	s.mu.RLock()
+	body, ok := s.docs[runID][name]
+	s.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("%w: %s of run %q", ErrNotFound, name, runID)
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("store: unmarshal %s of run %q: %w", name, runID, err)
+	}
+	return nil
+}
+
 // SaveStats stores or replaces the aggregate stats for a run.
 func (s *MemStore) SaveStats(runID domain.ID, stats obs.Stats) error {
 	if runID == "" {
@@ -135,48 +189,6 @@ func (s *MemStore) Stats(runID domain.ID) (obs.Stats, error) {
 		return obs.Stats{}, fmt.Errorf("%w: stats for run %q", ErrNotFound, runID)
 	}
 	return st, nil
-}
-
-// AppendMetric appends one metric sample to its run.
-func (s *MemStore) AppendMetric(m domain.MetricSample) error {
-	if m.RunID == "" {
-		return fmt.Errorf("store: metric runId is required")
-	}
-	s.mu.Lock()
-	s.metrics[m.RunID] = append(s.metrics[m.RunID], m)
-	s.mu.Unlock()
-	return nil
-}
-
-// AppendMetrics appends a batch of samples under a single lock. Validation runs
-// before any mutation so a bad sample rejects the whole batch without a partial
-// write. An empty batch is a no-op.
-func (s *MemStore) AppendMetrics(ms []domain.MetricSample) error {
-	if len(ms) == 0 {
-		return nil
-	}
-	for i := range ms {
-		if ms[i].RunID == "" {
-			return fmt.Errorf("store: metric[%d] runId is required", i)
-		}
-	}
-	s.mu.Lock()
-	for i := range ms {
-		rid := ms[i].RunID
-		s.metrics[rid] = append(s.metrics[rid], ms[i])
-	}
-	s.mu.Unlock()
-	return nil
-}
-
-// Metrics returns a copy of the metric samples for a run (never nil).
-func (s *MemStore) Metrics(runID domain.ID) ([]domain.MetricSample, error) {
-	s.mu.RLock()
-	src := s.metrics[runID]
-	out := make([]domain.MetricSample, len(src))
-	copy(out, src)
-	s.mu.RUnlock()
-	return out, nil
 }
 
 // SaveFindings replaces the findings for a run.
@@ -204,33 +216,48 @@ func (s *MemStore) Findings(runID domain.ID) ([]domain.Finding, error) {
 
 // snapshot is the on-disk JSON shape.
 type snapshot struct {
-	Experiments map[domain.ID]domain.Experiment     `json:"experiments"`
-	Runs        map[domain.ID]domain.RunExecution   `json:"runs"`
-	Stats       map[domain.ID]obs.Stats             `json:"stats"`
-	Metrics     map[domain.ID][]domain.MetricSample `json:"metrics"`
-	Findings    map[domain.ID][]domain.Finding      `json:"findings"`
+	Experiments map[domain.ID]domain.Experiment   `json:"experiments"`
+	Runs        map[domain.ID]domain.RunExecution `json:"runs"`
+	Stats       map[domain.ID]obs.Stats           `json:"stats"`
+	Findings    map[domain.ID][]domain.Finding    `json:"findings"`
+
+	Docs map[domain.ID]map[string]json.RawMessage `json:"docs,omitempty"`
 }
 
 // SaveToFile writes a JSON snapshot of the store to path.
 func (s *MemStore) SaveToFile(path string) error {
 	s.mu.RLock()
-	snap := snapshot{Experiments: s.experiments, Runs: s.runs, Stats: s.stats, Metrics: s.metrics, Findings: s.findings}
+	snap := snapshot{Experiments: s.experiments, Runs: s.runs, Stats: s.stats, Findings: s.findings, Docs: s.docs}
 	data, err := json.MarshalIndent(snap, "", "  ")
 	s.mu.RUnlock()
 	if err != nil {
 		return fmt.Errorf("store: marshal snapshot: %w", err)
 	}
-	// Write to a sibling temp file then rename, so a crash or disk-full mid-write
-	// cannot truncate or corrupt an existing snapshot (rename is atomic same-fs).
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if err := replaceFile(path, data); err != nil {
 		return fmt.Errorf("store: write snapshot: %w", err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("store: replace snapshot: %w", err)
-	}
 	return nil
+}
+
+// replaceFile writes a sibling temp file and renames it, so a crash or a full
+// disk mid-write cannot truncate what was there (a rename is atomic within a file
+// system). Only the owner can read it: runs name internal hosts and paths.
+func replaceFile(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp") // 0600
+	if err != nil {
+		return err
+	}
+	_, err = tmp.Write(data)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
 }
 
 // LoadFromFile replaces the store's contents with a JSON snapshot from path.
@@ -244,46 +271,18 @@ func (s *MemStore) LoadFromFile(path string) error {
 		return fmt.Errorf("store: unmarshal snapshot: %w", err)
 	}
 	s.mu.Lock()
-	s.experiments = nonNilExp(snap.Experiments)
-	s.runs = nonNilRun(snap.Runs)
-	s.stats = nonNilStats(snap.Stats)
-	s.metrics = nonNilMetrics(snap.Metrics)
-	s.findings = nonNilFindings(snap.Findings)
+	s.experiments = nonNil(snap.Experiments)
+	s.runs = nonNil(snap.Runs)
+	s.stats = nonNil(snap.Stats)
+	s.findings = nonNil(snap.Findings)
+	s.docs = nonNil(snap.Docs)
 	s.mu.Unlock()
 	return nil
 }
 
-func nonNilExp(m map[domain.ID]domain.Experiment) map[domain.ID]domain.Experiment {
+func nonNil[V any](m map[domain.ID]V) map[domain.ID]V {
 	if m == nil {
-		return make(map[domain.ID]domain.Experiment)
-	}
-	return m
-}
-
-func nonNilRun(m map[domain.ID]domain.RunExecution) map[domain.ID]domain.RunExecution {
-	if m == nil {
-		return make(map[domain.ID]domain.RunExecution)
-	}
-	return m
-}
-
-func nonNilStats(m map[domain.ID]obs.Stats) map[domain.ID]obs.Stats {
-	if m == nil {
-		return make(map[domain.ID]obs.Stats)
-	}
-	return m
-}
-
-func nonNilMetrics(m map[domain.ID][]domain.MetricSample) map[domain.ID][]domain.MetricSample {
-	if m == nil {
-		return make(map[domain.ID][]domain.MetricSample)
-	}
-	return m
-}
-
-func nonNilFindings(m map[domain.ID][]domain.Finding) map[domain.ID][]domain.Finding {
-	if m == nil {
-		return make(map[domain.ID][]domain.Finding)
+		return make(map[domain.ID]V)
 	}
 	return m
 }

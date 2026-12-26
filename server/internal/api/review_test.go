@@ -42,7 +42,7 @@ func TestReportJSONShape(t *testing.T) {
 	rep := Report{
 		Run:      domain.RunExecution{ID: "r", ExperimentID: "e", Mode: domain.RunLocal, Status: domain.RunCompleted, EndedAt: &end},
 		Stats:    obs.Stats{StatusCounts: map[int]int{200: 1}},
-		Findings: []domain.Finding{{RunID: "r", Category: domain.FindingContract, Severity: domain.SeverityCritical}},
+		Findings: []domain.Finding{{RunID: "r", Category: domain.FindingBreaks, Where: "pay", Text: domain.Text{"en": "x", "ko": "x"}}},
 	}
 	data, err := json.Marshal(rep)
 	if err != nil {
@@ -64,7 +64,7 @@ func TestReportJSONShape(t *testing.T) {
 	if len(findings) != 1 {
 		t.Fatalf("expected 1 finding, got %d", len(findings))
 	}
-	assertKeys(t, "Finding", findings[0], "runId", "category", "severity")
+	assertKeys(t, "Finding", findings[0], "runId", "category", "where", "text")
 }
 
 func assertKeys(t *testing.T, what string, m map[string]json.RawMessage, keys ...string) {

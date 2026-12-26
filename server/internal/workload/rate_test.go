@@ -20,7 +20,7 @@ func TestNewRateFuncConstant(t *testing.T) {
 }
 
 func TestNewRateFuncConstantFallsBackToStartRate(t *testing.T) {
-	// PeakRate omitted: StartRate is the level (mirrors load.NewStrategy fallback).
+	// PeakRate omitted: StartRate is the level.
 	r, err := NewRateFunc(domain.ArrivalProfile{Shape: domain.RateConstant, StartRate: 42})
 	if err != nil {
 		t.Fatalf("NewRateFunc: %v", err)

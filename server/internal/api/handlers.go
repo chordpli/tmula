@@ -11,30 +11,8 @@ import (
 	"github.com/chordpli/tmula/server/internal/domain"
 )
 
-// getCapacity estimates what a target population implies for a run via Little's
-// Law: GET /capacity?totalUsers=&windowSeconds=&avgSessionSeconds=&perWorkerCap=
-func (s *Server) getCapacity(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	totalUsers := atoiDefault(q.Get("totalUsers"), 0)
-	windowSeconds := atofDefault(q.Get("windowSeconds"), 0)
-	avgSessionSeconds := atofDefault(q.Get("avgSessionSeconds"), 0)
-	perWorkerCap := atoiDefault(q.Get("perWorkerCap"), 2000)
-	if totalUsers <= 0 || windowSeconds <= 0 || avgSessionSeconds <= 0 {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("totalUsers, windowSeconds and avgSessionSeconds must be > 0"))
-		return
-	}
-	writeJSON(w, http.StatusOK, domain.PlanCapacity(totalUsers, windowSeconds, avgSessionSeconds, perWorkerCap))
-}
-
 func atoiDefault(s string, def int) int {
 	if v, err := strconv.Atoi(s); err == nil {
-		return v
-	}
-	return def
-}
-
-func atofDefault(s string, def float64) float64 {
-	if v, err := strconv.ParseFloat(s, 64); err == nil {
 		return v
 	}
 	return def
@@ -64,7 +42,7 @@ func (s *Server) getExperiment(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("experiment %q not found", id))
 		return
 	}
-	writeJSON(w, http.StatusOK, spec)
+	writeJSON(w, http.StatusOK, withoutSecrets(spec).Spec)
 }
 
 func (s *Server) runExperiment(w http.ResponseWriter, r *http.Request) {
@@ -72,13 +50,17 @@ func (s *Server) runExperiment(w http.ResponseWriter, r *http.Request) {
 	runID, err := s.StartRun(id)
 	if err != nil {
 		var ge *guardError
+		var busy *busyError
 		switch {
 		case errors.Is(err, errExperimentNotFound):
 			writeErr(w, http.StatusNotFound, err)
+		case errors.As(err, &busy):
+			writeErr(w, http.StatusConflict, err)
 		case errors.As(err, &ge):
 			writeErr(w, http.StatusForbidden, ge.err)
 		default:
-			writeErr(w, http.StatusInternalServerError, err)
+			// What is left is a spec that cannot be played.
+			writeErr(w, http.StatusBadRequest, err)
 		}
 		return
 	}
@@ -99,10 +81,9 @@ func (s *Server) killRun(w http.ResponseWriter, r *http.Request) {
 		reason = "operator kill"
 	}
 	rs.mu.Lock()
-	if rs.exec.Status != domain.RunRunning {
-		st := rs.exec.Status
+	if st := rs.exec.Status; st != domain.RunRunning || !rs.live.sending() {
 		rs.mu.Unlock()
-		writeErr(w, http.StatusConflict, fmt.Errorf("run %q is not running (status: %s)", id, st))
+		writeErr(w, http.StatusConflict, fmt.Errorf("run %q sends nothing any more (status: %s)", id, st))
 		return
 	}
 	rs.exec.Status = domain.RunKilled
@@ -143,9 +124,11 @@ func (s *Server) streamRun(w http.ResponseWriter, r *http.Request) {
 
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	emit := func() {
+	// final tells that the result is ready. The status does not: a run that was
+	// stopped says so at once, and works out its answer afterwards.
+	emit := func(final bool) {
 		status, reason := rs.snapshotStatus()
-		ev := map[string]any{"status": status, "reason": reason, "stats": rs.stats()}
+		ev := map[string]any{"status": status, "reason": reason, "stats": rs.collector.Snapshot(), "live": rs.live.snapshot(), "final": final}
 		b, _ := json.Marshal(ev)
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
@@ -155,10 +138,10 @@ func (s *Server) streamRun(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-rs.done:
-			emit() // final frame
+			emit(true)
 			return
 		case <-ticker.C:
-			emit()
+			emit(false)
 		}
 	}
 }
@@ -169,6 +152,17 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// writeErr answers with what went wrong. If the person at the console can do something
+// about it, text says so in every language there is.
 func writeErr(w http.ResponseWriter, code int, err error) {
-	writeJSON(w, code, map[string]string{"error": err.Error()})
+	var busy *busyError
+	other := domain.ID("")
+	if errors.As(err, &busy) {
+		other = busy.run
+	}
+	writeJSON(w, code, struct {
+		Error string      `json:"error"`
+		Text  domain.Text `json:"text,omitempty"`
+		Run   domain.ID   `json:"run,omitempty"` // the run that is in the way
+	}{err.Error(), domain.InWords(err), other})
 }

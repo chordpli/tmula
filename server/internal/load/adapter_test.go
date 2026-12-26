@@ -37,6 +37,35 @@ func TestRenderSubstitutesVariables(t *testing.T) {
 	}
 }
 
+// TestRenderSaysWhatTheBodyIs: most servers do not read a body of an unknown kind.
+func TestRenderSaysWhatTheBodyIs(t *testing.T) {
+	for _, c := range []struct {
+		headers map[string]string
+		payload string
+		want    string
+	}{
+		{nil, `{"sku":"{{.sku}}"}`, "application/json"},
+		{nil, "{{.sku}}=1", "application/x-www-form-urlencoded"}, // known once it is filled in
+		{map[string]string{"content-type": "text/csv"}, "a=1", "text/csv"},
+		{nil, "", ""},
+	} {
+		tmpl := domain.APITemplate{Method: "POST", Path: "/", Headers: c.headers, PayloadTemplate: c.payload}
+		r, err := Render(tmpl, "http://sut", domain.Credential{}, map[string]string{"sku": "a-1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := ""
+		for name, value := range r.Headers {
+			if strings.EqualFold(name, "Content-Type") {
+				got += value
+			}
+		}
+		if got != c.want {
+			t.Errorf("%q: sent as %q, want %q", c.payload, got, c.want)
+		}
+	}
+}
+
 func TestRenderMissingVariableErrors(t *testing.T) {
 	tmpl := domain.APITemplate{Method: "GET", Path: "/x/{{.missing}}"}
 	if _, err := Render(tmpl, "http://x", domain.Credential{}, nil); err == nil {
@@ -158,7 +187,7 @@ func TestRESTAdapterOmitsUnsafeCorrelationHeaders(t *testing.T) {
 		Correlation: RequestCorrelation{
 			RunID:      "run-1\r\nbad",
 			ScenarioID: "",
-			NodeID:     "node-1",
+			NodeID:     "get_결제",
 			SessionID:  "session\nbad",
 		},
 	}
@@ -171,7 +200,7 @@ func TestRESTAdapterOmitsUnsafeCorrelationHeaders(t *testing.T) {
 	if got.Get(HeaderScenarioID) != "" {
 		t.Errorf("%s should be omitted for empty value, got %q", HeaderScenarioID, got.Get(HeaderScenarioID))
 	}
-	assertHeader(t, got, HeaderNodeID, "node-1")
+	assertHeader(t, got, HeaderNodeID, "get_%EA%B2%B0%EC%A0%9C")
 	if got.Get(HeaderSessionID) != "" {
 		t.Errorf("%s should be omitted for unsafe value, got %q", HeaderSessionID, got.Get(HeaderSessionID))
 	}

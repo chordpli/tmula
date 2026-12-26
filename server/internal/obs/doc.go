@@ -1,4 +1,3 @@
-// Package obs collects client-side observations (status, latency percentiles,
-// timeouts, error rate) and classifies findings (threshold, contract,
-// mutation, availability). Server-side metrics integration is opt-in.
+// Package obs collects what the visitors saw: the status, latency and errors of every
+// request, summed up while the run goes on. What it means is told by package verdict.
 package obs

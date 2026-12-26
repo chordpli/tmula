@@ -8,12 +8,9 @@ func TestEnumValidity(t *testing.T) {
 		ProtocolREST, ProtocolGRPC, ProtocolWS,
 		CredPool, CredBootstrapSignup, CredLogin,
 		LoginPerUser, LoginShared,
-		LoadWeight, LoadRamp, LoadSpike, LoadSoak,
 		RunLocal, RunDistributed,
 		RunPending, RunRunning, RunCompleted, RunKilled, RunFailed,
-		FindingThreshold, FindingContract, FindingMutation, FindingAvailability,
-		SeverityCritical, SeverityWarning, SeverityInfo,
-		RoleOperator, RoleViewer,
+		FindingBreaks, FindingFails, FindingLimit,
 	}
 	for _, v := range valid {
 		if !v.Valid() {
@@ -24,8 +21,8 @@ func TestEnumValidity(t *testing.T) {
 	invalid := []interface{ Valid() bool }{
 		EnvClass("prod"), Protocol("tcp"), CredentialStrategy("oauth"),
 		LoginScope("global"),
-		LoadStrategy("burst"), RunMode("cluster"), RunStatus("paused"),
-		FindingCategory("perf"), Severity("fatal"), AccessRole("admin"),
+		RunMode("cluster"), RunStatus("paused"),
+		FindingCategory("perf"),
 	}
 	for _, v := range invalid {
 		if v.Valid() {

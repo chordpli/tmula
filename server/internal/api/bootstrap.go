@@ -1,15 +1,22 @@
 package api
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
-	"log/slog"
+	"maps"
+	"net/http"
+	"slices"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/chordpli/tmula/server/internal/auth"
 	"github.com/chordpli/tmula/server/internal/domain"
 	"github.com/chordpli/tmula/server/internal/load"
+	"github.com/chordpli/tmula/server/internal/runspec"
 	"github.com/chordpli/tmula/server/internal/safety"
 )
 
@@ -32,7 +39,7 @@ const (
 // bootstrapAuth bundles the runtime pieces a bootstrap-signup run is driven by: the
 // signup provider (cache-by-index + in-flight dedup + Prewarm) and the
 // effective prewarm concurrency. It is built once per run, above the load runner,
-// from the spec's compiled signup flow. A later PR adds the teardown half.
+// from the spec's compiled signup flow.
 type bootstrapAuth struct {
 	provider *auth.BootstrapSignupProvider
 	// prewarmConcurrency bounds the provisioning burst: min(RateCap.MaxConcurrency,
@@ -40,9 +47,12 @@ type bootstrapAuth struct {
 	prewarmConcurrency int
 	// keepAccounts records the run's opt-out: when true the provider was built with
 	// no teardown func, so its Teardown is a cache-clearing no-op and the accounts
-	// are intentionally left in place (for a later reproduce under the same live
-	// principals).
+	// are intentionally left in place, to look at them after the run.
 	keepAccounts bool
+	// patience and limit bound the deleting, see runTeardown.
+	patience, limit time.Duration
+	// stuck is what is left after tryOut could not delete anything. Nobody tries it again.
+	stuck *auth.Cleanup
 }
 
 // bootstrapAuthFor builds the bootstrap-signup provider for a CredBootstrapSignup
@@ -50,9 +60,9 @@ type bootstrapAuth struct {
 // wrapping it in a BootstrapSignupProvider. It returns (nil, nil) for any
 // non-bootstrap pool, so callers can branch on it. The signup runner is guarded by
 // the run's safety policy so the signup endpoint obeys the same allowlist and rate
-// cap as the simulated traffic, and carries no result/event sink so the
-// provisioning traffic stays findings-isolated.
-func (s *Server) bootstrapAuthFor(spec RunSpec, guard *safety.Guard) (*bootstrapAuth, error) {
+// cap as the simulated traffic, and carries no result/event sink, so making the
+// accounts is not counted as traffic of the visitors.
+func (s *Server) bootstrapAuthFor(rs *runState, spec RunSpec) (*bootstrapAuth, error) {
 	if spec.CredentialPool == nil || spec.CredentialPool.Strategy != domain.CredBootstrapSignup {
 		return nil, nil
 	}
@@ -66,23 +76,20 @@ func (s *Server) bootstrapAuthFor(spec RunSpec, guard *safety.Guard) (*bootstrap
 	if err != nil {
 		return nil, fmt.Errorf("api: compile signup flow: %w", err)
 	}
-	// A dedicated runner for the signup flow: same adapter and base URL as the run,
-	// guarded so the signup endpoint is allowlist-checked and rate-capped. It carries
-	// no result/event sink, so RunOnce (which the transport drives) stays findings-
-	// isolated even if those were set.
-	runner := load.NewRunner(s.adapter, spec.TargetEnv.BaseURL, flow.Templates, load.WithGuard(guard))
 	// Idempotent provisioning: retry a transient 429/5xx with bounded, cancellable
 	// backoff (a deterministic 409 = success is handled inside the walk). Every retry
 	// still flows through the guarded runner, so the burst respects the run's rate
-	// cap. The default clock is a real cancellable timer.
-	signup, err := load.NewSignupRunner(runner, flow, spec.Seed, load.WithSignupRetry(load.SignupRetry{
-		MaxAttempts: signupRetryAttempts,
-		BaseDelay:   signupRetryBaseDelay,
-	}))
+	// cap. The default clock is a real cancellable timer. Visitors who sign up on
+	// arrival try once: a second try would hide that the first one was turned away.
+	retry := load.SignupRetry{MaxAttempts: signupRetryAttempts, BaseDelay: signupRetryBaseDelay}
+	if spec.IsOpen() {
+		retry.MaxAttempts = 1
+	}
+	signup, err := load.NewSignupRunner(s.signInRunner(spec, flow.Templates, rs.guard, load.WithCorrelationIDs(rs.exec.ID, "")), flow, spec.Seed, load.WithSignupRetry(retry))
 	if err != nil {
 		return nil, fmt.Errorf("api: compile signup flow: %w", err)
 	}
-	provider, err := auth.NewBootstrapSignupProvider(auth.SignupFunc(signup))
+	provider, err := auth.NewBootstrapSignupProvider(rs.saysWhatIsShared(spec, signup))
 	if err != nil {
 		return nil, fmt.Errorf("api: build bootstrap provider: %w", err)
 	}
@@ -92,7 +99,7 @@ func (s *Server) bootstrapAuthFor(spec RunSpec, guard *safety.Guard) (*bootstrap
 	// gating-safety contract: a runnable bootstrap pool either has a teardown or an
 	// explicit keep-accounts opt-out (enforced by Validate on the run path).
 	if sf.HasTeardown() && !spec.CredentialPool.KeepAccounts {
-		teardown, err := s.teardownFuncFor(spec, sf, guard)
+		teardown, err := s.teardownFuncFor(spec, sf, rs.guard)
 		if err != nil {
 			return nil, fmt.Errorf("api: compile teardown flow: %w", err)
 		}
@@ -102,16 +109,35 @@ func (s *Server) bootstrapAuthFor(spec RunSpec, guard *safety.Guard) (*bootstrap
 		provider:           provider,
 		prewarmConcurrency: effectivePrewarmConcurrency(spec.TargetEnv.RateCap.MaxConcurrency),
 		keepAccounts:       spec.CredentialPool.KeepAccounts,
+		patience:           teardownPatience,
+		limit:              teardownLimit,
 	}, nil
 }
 
-// teardownFuncFor compiles a signup flow's teardown journey into an auth.TeardownFunc:
-// each call walks the teardown flow once through the findings-isolated RunOnce,
-// rendering the provisioned account's subject as {{.subject}} (and its index as
-// {{.userIndex}}), so a "DELETE /accounts/{{.subject}}" removes the exact account
-// that was provisioned. The teardown runner is guarded like the run and the signup,
-// and carries no result/event sink, so deprovision traffic produces zero findings.
-func (s *Server) teardownFuncFor(spec RunSpec, sf domain.SignupFlow, guard *safety.Guard) (auth.TeardownFunc, error) {
+// errNotOurs is why an account stays that the run has not made for sure.
+var errNotOurs = errors.New("the run has not made this account, as far as anybody knows")
+
+// errNameless is why an account stays that nobody can name.
+var errNameless = domain.Tell(
+	"the answer to the sign-up did not say which account it is",
+	"가입 응답에 어느 계정인지 적혀 있지 않았어요")
+
+// teardownFuncFor makes what deletes an account again: it plays the teardown of the
+// scenario, with the {{.subject}}, the {{.userIndex}} and the {{.visitor}} of the account.
+// What it sends is not counted as traffic of the visitors.
+//
+// Only an account that the run has made for sure is deleted, or one that goes by the name
+// of a visitor, which nobody else has. Any other may be somebody's.
+//
+// It obeys the same allowlist and limits as the run, but by a guard of its own. The one of
+// the run is closed for good when somebody stops it, and that is when there are accounts
+// to delete. The requests of both count together.
+func (s *Server) teardownFuncFor(spec RunSpec, sf domain.SignupFlow, run *safety.Guard) (auth.TeardownFunc, error) {
+	guard, err := safety.NewGuardForEnv(spec.TargetEnv, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	guard.CountWith(run)
 	graph, templates, err := compileSignupSteps(sf.Teardown, "teardown")
 	if err != nil {
 		return nil, err
@@ -120,24 +146,48 @@ func (s *Server) teardownFuncFor(spec RunSpec, sf domain.SignupFlow, guard *safe
 	if start == "" {
 		start = sf.Teardown[0].ID
 	}
-	runner := load.NewRunner(s.adapter, spec.TargetEnv.BaseURL, templates, load.WithGuard(guard))
+	runner := s.signInRunner(spec, templates, guard)
 	nodeTmpl, err := runner.ResolveNodeTemplates(graph)
 	if err != nil {
 		return nil, fmt.Errorf("api: compile teardown flow: %w", err)
 	}
+	needs := runspec.Needs(slices.Collect(maps.Values(templates))...)
+	byName := needs[load.VisitorVar] && !needs["subject"] && !needs["userIndex"] && !needs["token"]
 	maxSteps := len(sf.Teardown)
+	others := "" // the step of the journey that may have given the session of the visitor to somebody else
+	for _, n := range spec.Graph.Nodes {
+		if t, sends := spec.Templates[n.APITemplateID]; others == "" && sends && load.LetsSomebodyIn(t) {
+			others = t.Name()
+		}
+	}
 	return func(ctx context.Context, userIndex int, cred domain.Credential) error {
+		switch {
+		case !cred.Made && !byName:
+			return errNotOurs
+		case needs["subject"] && cred.Subject == "":
+			return errNameless
+		}
+		if len(cred.Cookies) > 0 {
+			cred.Others = cmp.Or(cred.Others, others)
+		}
 		user := load.VirtualUser{
 			ID:   "teardown-" + strconv.Itoa(userIndex),
 			Cred: cred,
 			Vars: map[string]string{
-				"userIndex": strconv.Itoa(userIndex),
-				"subject":   cred.Subject,
+				"userIndex":     strconv.Itoa(userIndex),
+				"subject":       cred.Subject,
+				load.VisitorVar: cred.Visitor,
 			},
 		}
-		// The teardown walk is findings-isolated (RunOnce touches no sink) and seeded
-		// off the run seed + index, mirroring the signup walk for the same identity.
-		_, err := runner.RunOnce(ctx, graph, nodeTmpl, start, maxSteps, user, spec.Seed+int64(userIndex))
+		// Seeded off the run seed + index, like the signup walk for the same identity.
+		err := runner.Teardown(ctx, graph, nodeTmpl, start, maxSteps, user, spec.Seed+int64(userIndex))
+		var no load.Refusal
+		if !cred.Made && errors.As(err, &no) && (no.Status == http.StatusNotFound || no.Status == http.StatusGone) {
+			return nil // it was never made
+		}
+		if err != nil && ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		return err
 	}, nil
 }
@@ -163,40 +213,100 @@ func (b *bootstrapAuth) Prewarm(ctx context.Context, n int) error {
 	})
 }
 
-// teardownBaseTimeout and teardownPerAccount scale the deprovision budget with the
-// pool size: a fresh context with a timeout of base + perAccount*n, capped, so a
-// large pool gets enough time to tear down without an unbounded hang on a wedged
-// teardown endpoint.
+// Deleting the accounts goes on as long as it gets anywhere, but not forever.
 const (
-	teardownBaseTimeout = 30 * time.Second
-	teardownPerAccount  = 50 * time.Millisecond
-	teardownMaxTimeout  = 10 * time.Minute
+	teardownPatience = 30 * time.Second
+	teardownLimit    = 10 * time.Minute
 )
 
-// runTeardown deprovisions the run's bootstrap accounts. It is invoked from a
-// deferred call on the run-execution goroutine AFTER the run finishes (or is
-// killed), and it runs Teardown on a FRESH context.Background() — never the run
-// context — with a timeout scaled to the pool size, so a killed or timed-out run
-// still deprovisions every account it created. A keep-accounts run skips it
-// entirely (the provider has no teardown func anyway, but skip avoids the no-op
-// churn). Teardown is best-effort: an orphaned account is logged at ERROR inside
-// the provider and the aggregated error is logged here, never propagated into the
-// run's status — the load result stands on its own.
-func (b *bootstrapAuth) runTeardown(runID domain.ID, poolSize int) {
+// A run makes a few accounts before all others, see tryOut. It is more than one, because what
+// everybody gets was there before. Hardly a visitor has these numbers.
+const (
+	tried      = 2
+	firstTried = 99_998
+)
+
+// tryOut makes a few accounts and deletes them again, before the run makes hundreds of them. That
+// something is wrong with a teardown often shows only then: at an address that has changed, with
+// a login that may not delete anybody, on a server that doesn't tell whose account it is about to
+// delete. The error says why none of them could be deleted. What is wrong with the sign-up is for
+// the run to find out.
+func (b *bootstrapAuth) tryOut(ctx context.Context) error {
+	if b == nil || b.keepAccounts {
+		return nil
+	}
+	within, cancel := context.WithTimeoutCause(ctx, b.patience, domain.Tell(
+		fmt.Sprintf("it took longer than %.0f seconds", b.patience.Seconds()),
+		fmt.Sprintf("%.0f초가 지나도 끝나지 않았어요", b.patience.Seconds())))
+	defer cancel()
+	if prewarmBounded(within, tried, b.prewarmConcurrency, func(ctx context.Context, i int) error {
+		_, err := b.provider.Acquire(ctx, firstTried+i)
+		return err
+	}) != nil {
+		return nil
+	}
+	var gone atomic.Int32
+	try := func() (out auth.Cleanup, fine bool) {
+		out = b.provider.Teardown(within, b.prewarmConcurrency, func() { gone.Add(1) })
+		return out, gone.Load() > 0 || len(out.Left) == 0 || ctx.Err() != nil
+	}
+	first, fine := try()
+	if fine {
+		return nil
+	}
+	select { // some servers need a moment until an account is known everywhere
+	case <-time.After(time.Second):
+	case <-within.Done():
+	}
+	out, fine := try()
+	if fine {
+		return nil
+	}
+	b.stuck = &out
+	why := domain.InAnyWords(cmp.Or(first.Why, out.Why)) // the first try may have gone half the way
+	return domain.Tell(
+		fmt.Sprintf("it could not delete the accounts it makes, so no visitors were sent. It had made a few to try that. %s. To leave all of them there, use --keep-accounts",
+			strings.TrimRight(why[domain.English], ". ")),
+		fmt.Sprintf("실행이 만드는 계정을 지울 수 없어서 방문자를 보내지 않았어요. 먼저 몇 개를 만들어서 지워 봤어요. %s. 계정을 모두 남겨 둬도 되면 --keep-accounts를 붙이세요",
+			strings.TrimRight(why[domain.Korean], ". ")))
+}
+
+// runTeardown deletes the accounts a run has made for its visitors, however it came to its
+// end. The context of the run may be over by then, so this has one of its own. If some
+// accounts can't be deleted, the result of the run stands all the same, but its report has
+// to say so: somebody would have to do it by hand.
+func (b *bootstrapAuth) runTeardown(rs *runState) {
 	if b == nil || b.keepAccounts {
 		return
 	}
-	timeout := teardownBaseTimeout + time.Duration(poolSize)*teardownPerAccount
-	if timeout > teardownMaxTimeout {
-		timeout = teardownMaxTimeout
+	if b.stuck != nil {
+		b.stuck.Why = nil // it is why the run did not start
+		rs.note(accountNotes(*b.stuck)...)
+		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	if err := b.provider.Teardown(ctx); err != nil {
-		// Best-effort: orphans are already logged per-account at ERROR by the
-		// provider; surface the aggregate here too, but never fail the run for it.
-		slog.Error("bootstrap teardown incomplete", "run", runID, "err", err)
+	accounts := b.provider.Accounts()
+	if accounts == 0 {
+		return
 	}
+	rs.live.tidyUp(accounts)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	stuck := time.AfterFunc(b.patience, func() {
+		cancel(domain.Tell(
+			fmt.Sprintf("for %.0f seconds not a single one could be deleted, so nobody tried the others", b.patience.Seconds()),
+			fmt.Sprintf("%.0f초 동안 하나도 지우지 못해서 나머지는 그만뒀어요", b.patience.Seconds())))
+	})
+	defer stuck.Stop()
+	late := time.AfterFunc(b.limit, func() {
+		cancel(domain.Tell(
+			fmt.Sprintf("there was no time for the others after %.0f minutes", b.limit.Minutes()),
+			fmt.Sprintf("%.0f분이 지나서 나머지는 지우지 못했어요", b.limit.Minutes())))
+	})
+	defer late.Stop()
+	rs.note(accountNotes(b.provider.Teardown(ctx, b.prewarmConcurrency, func() {
+		rs.live.deleted.Add(1)
+		stuck.Reset(b.patience)
+	}))...)
 }
 
 // compileSignupFlow turns a declarative domain.SignupFlow into a runnable
@@ -213,6 +323,7 @@ func compileSignupFlow(flow domain.SignupFlow) (load.SignupFlow, error) {
 	if start == "" && len(flow.Steps) > 0 {
 		start = flow.Steps[0].ID
 	}
+	graph, start = signInSteps(graph, start)
 	return load.SignupFlow{
 		Graph:      graph,
 		Templates:  templates,

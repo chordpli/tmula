@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/chordpli/tmula/server/internal/domain"
+	"github.com/chordpli/tmula/server/internal/load"
 )
 
 // fakeProm answers every query_range with one small matrix series.
@@ -49,6 +50,23 @@ func TestRunAttachesServerMetrics(t *testing.T) {
 	}
 	if got := rep.ServerMetrics[0].Points; len(got) != 2 || got[1].V != 0.9 {
 		t.Errorf("points = %+v, want the fetched samples", got)
+	}
+}
+
+// Whoever stops a run wants to see what the server went through all the more.
+func TestMetricsOfAStoppedRun(t *testing.T) {
+	sut := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	defer sut.Close()
+	prom := fakeProm()
+	defer prom.Close()
+	s := NewServer(load.NewRESTAdapter(30 * time.Second))
+	run := begin(t, s, metricsSpec(sut.URL, prom.URL))
+	stop := httptest.NewRecorder()
+	s.Handler().ServeHTTP(stop, httptest.NewRequest(http.MethodPost, "http://localhost/runs/"+string(run)+"/kill", nil))
+	<-s.runs[run].done
+	rep, _ := s.reportFor(run)
+	if rep.Run.Status != domain.RunKilled || rep.MetricsError != "" || len(rep.ServerMetrics) != 1 {
+		t.Errorf("%s: %d series, %q", rep.Run.Status, len(rep.ServerMetrics), rep.MetricsError)
 	}
 }
 

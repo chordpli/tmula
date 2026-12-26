@@ -28,7 +28,7 @@ func fillAuthPlaceholders(s scenariofile.Scenario) scenariofile.Scenario {
 	}
 	if s.Auth.Login != nil {
 		for i := range s.Auth.Login.Flow {
-			s.Auth.Login.Flow[i].Body = replaceMeTestRE.ReplaceAllString(s.Auth.Login.Flow[i].Body, "filled-secret")
+			s.Auth.Login.Flow[i].Body = scenariofile.Payload(replaceMeTestRE.ReplaceAllString(string(s.Auth.Login.Flow[i].Body), "filled-secret"))
 			for k, v := range s.Auth.Login.Flow[i].Headers {
 				s.Auth.Login.Flow[i].Headers[k] = replaceMeTestRE.ReplaceAllString(v, "filled-secret")
 			}
@@ -109,17 +109,17 @@ paths:
 	if ct := step.Headers["Content-Type"]; ct != "application/x-www-form-urlencoded" {
 		t.Errorf("login Content-Type = %q, want application/x-www-form-urlencoded", ct)
 	}
-	if !strings.Contains(step.Body, "grant_type=password") {
-		t.Errorf("login body = %q, want grant_type=password", step.Body)
+	if !strings.Contains(string(step.Body), "grant_type=password") {
+		t.Errorf("login body = %q, want grant_type=password", string(step.Body))
 	}
-	if !strings.Contains(step.Body, "REPLACE_ME_PASSWORD") {
-		t.Errorf("login body = %q, want a REPLACE_ME_PASSWORD placeholder", step.Body)
+	if !strings.Contains(string(step.Body), "REPLACE_ME_PASSWORD") {
+		t.Errorf("login body = %q, want a REPLACE_ME_PASSWORD placeholder", string(step.Body))
 	}
-	if !strings.Contains(step.Body, "REPLACE_ME_USERNAME") {
-		t.Errorf("login body = %q, want a REPLACE_ME_USERNAME placeholder", step.Body)
+	if !strings.Contains(string(step.Body), "REPLACE_ME_USERNAME") {
+		t.Errorf("login body = %q, want a REPLACE_ME_USERNAME placeholder", string(step.Body))
 	}
 	// The placeholders must not break the run: the body is rendered as a template.
-	assertTemplateSafe(t, "password login body", step.Body)
+	assertTemplateSafe(t, "password login body", string(step.Body))
 	if s.Auth.Login.Capture.Token != "" {
 		t.Errorf("token capture = %q, want empty (E1 auto-detects access_token)", s.Auth.Login.Capture.Token)
 	}
@@ -171,13 +171,13 @@ paths:
 		t.Fatalf("auth = %+v, want a login strategy", s.Auth)
 	}
 	step := s.Auth.Login.Flow[0]
-	if !strings.Contains(step.Body, "grant_type=client_credentials") {
-		t.Errorf("login body = %q, want grant_type=client_credentials", step.Body)
+	if !strings.Contains(string(step.Body), "grant_type=client_credentials") {
+		t.Errorf("login body = %q, want grant_type=client_credentials", string(step.Body))
 	}
-	if !strings.Contains(step.Body, "REPLACE_ME_CLIENT_ID") || !strings.Contains(step.Body, "REPLACE_ME_CLIENT_SECRET") {
-		t.Errorf("login body = %q, want REPLACE_ME_CLIENT_ID and REPLACE_ME_CLIENT_SECRET", step.Body)
+	if !strings.Contains(string(step.Body), "REPLACE_ME_CLIENT_ID") || !strings.Contains(string(step.Body), "REPLACE_ME_CLIENT_SECRET") {
+		t.Errorf("login body = %q, want REPLACE_ME_CLIENT_ID and REPLACE_ME_CLIENT_SECRET", string(step.Body))
 	}
-	assertTemplateSafe(t, "clientCredentials login body", step.Body)
+	assertTemplateSafe(t, "clientCredentials login body", string(step.Body))
 	if step.Request != "POST /token" {
 		t.Errorf("login request = %q, want POST /token (path of the absolute tokenUrl)", step.Request)
 	}
@@ -233,11 +233,11 @@ paths:
 	if step.Request != "POST /login" {
 		t.Errorf("login request = %q, want POST /login (the discovered login op)", step.Request)
 	}
-	if !strings.Contains(step.Body, "REPLACE_ME_PASSWORD") {
-		t.Errorf("login body = %q, want the password field marked REPLACE_ME_PASSWORD", step.Body)
+	if !strings.Contains(string(step.Body), "REPLACE_ME_PASSWORD") {
+		t.Errorf("login body = %q, want the password field marked REPLACE_ME_PASSWORD", string(step.Body))
 	}
-	if strings.Contains(step.Body, "s3cret") {
-		t.Errorf("login body = %q, must not leak the example password", step.Body)
+	if strings.Contains(string(step.Body), "s3cret") {
+		t.Errorf("login body = %q, must not leak the example password", string(step.Body))
 	}
 	if s.Auth.Login.Capture.Token != "" {
 		t.Errorf("token capture = %q, want empty (auto-detect)", s.Auth.Login.Capture.Token)
@@ -567,6 +567,39 @@ paths:
 	}
 	if !hasAdvisory(s.AuthAdvisories, "mint-managed-idp", "idp.example.com") {
 		t.Errorf("advisories = %+v, want mint-managed-idp with the IdP host", s.AuthAdvisories)
+	}
+}
+
+// TestSigningInIsNotSigningUp: whoever signs up twice with one name is turned away, and
+// what renews a login needs one.
+func TestSigningInIsNotSigningUp(t *testing.T) {
+	for paths, want := range map[string]string{
+		"/auth/register /auth/signin":                        "POST /auth/signin",
+		"/auth/refresh /auth/register /auth/logout /session": "POST /session",
+		"/sessions /users/login":                             "POST /users/login",
+		"/oauth/token/refresh /oauth/token":                  "POST /oauth/token",
+		"/oauth/register /oauth/token":                       "POST /oauth/token", // registers an app
+		"/signup":                                            "",                  // no way in is known
+		"/chat/sessions/{id}/messages":                       "",
+	} {
+		doc := "components: {securitySchemes: {b: {type: http, scheme: bearer}}}\nsecurity: [{b: []}]\npaths:\n  /orders: {get: {}}\n"
+		for _, path := range strings.Fields(paths) {
+			doc += "  \"" + path + "\": {post: {}}\n"
+		}
+		s, err := FromOpenAPI([]byte(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch login := s.Auth.Login; {
+		case want == "":
+			if login != nil {
+				t.Errorf("%s: visitors sign in with %s, want no guess", paths, login.Flow[0].Request)
+			}
+		case login == nil:
+			t.Errorf("%s: no way to sign in, want %s", paths, want)
+		case login.Flow[0].Request != want:
+			t.Errorf("%s: visitors sign in with %s, want %s", paths, login.Flow[0].Request, want)
+		}
 	}
 }
 

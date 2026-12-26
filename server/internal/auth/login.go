@@ -98,7 +98,7 @@ func (l *LoginProvider) Acquire(ctx context.Context, userIndex int) (domain.Cred
 
 	l.mu.Lock()
 	if err != nil {
-		call.err = fmt.Errorf("auth: login user %d: %w", userIndex, err)
+		call.err = err
 	} else {
 		call.cred = cred
 		l.cache[userIndex] = cred
@@ -117,6 +117,13 @@ func (l *LoginProvider) Acquire(ctx context.Context, userIndex int) (domain.Cred
 // as a grant_type=refresh_token exchange.
 func (l *LoginProvider) SetRefreshToken(refresh RefreshTokenFunc) {
 	l.refreshToken = refresh
+}
+
+// Forget drops the credential of userIndex, so that the next Acquire logs in again.
+func (l *LoginProvider) Forget(userIndex int) {
+	l.mu.Lock()
+	delete(l.cache, userIndex)
+	l.mu.Unlock()
 }
 
 // Set replaces the cached credential for userIndex. It is how a mid-run refresh
@@ -159,14 +166,6 @@ func (l *LoginProvider) peek(userIndex int) (domain.Credential, bool) {
 // dedup wraps them without touching the api layer: (1) read the current credential,
 // (2) exchange it for a fresh one, (3) write the result back. See refreshOnce.
 func (l *LoginProvider) Refresh(ctx context.Context, userIndex int) (domain.Credential, error) {
-	// TODO(slice3): post-failure backoff. A per-key cooldown (inject a clock; on a
-	// recent FAILED attempt return a cooldown error to skip the exchange) was considered
-	// here and DEFERRED: single-flight above already bounds the concurrent storm, and a
-	// cooldown would convert a legitimate sequential recovery attempt into a forced
-	// excused-401 for the cooldown window — degrading the reactive single-retry recovery
-	// the runtime depends on (runtime.go classifies any Refresh error as auth-refresh
-	// with no retry). Backoff is a secondary refinement; revisit only if a sustained-401
-	// sequential storm proves to hammer the token endpoint in practice.
 	l.mu.Lock()
 	if call, ok := l.refreshInflight[userIndex]; ok {
 		// A rotation for this key is already in flight: wait for it and share its result
@@ -200,8 +199,7 @@ func (l *LoginProvider) Refresh(ctx context.Context, userIndex int) (domain.Cred
 // refresh token, it performs a real grant_type=refresh_token exchange: read-current
 // (peek) → exchange (refreshToken) → write-back (Set). A refresh-token exchange
 // FAILURE surfaces as an error (no silent fall back to re-login after a real
-// attempt), so the runtime tags it ErrorClassAuthRefresh rather than masking a broken
-// refresh endpoint.
+// attempt), so that a broken refresh endpoint shows.
 //
 // Otherwise — no refresh transport, or no captured refresh token — it FALLS BACK to
 // re-running the full login (token), exactly as before this seam existed. A failed

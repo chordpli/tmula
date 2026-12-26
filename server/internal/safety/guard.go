@@ -36,7 +36,7 @@ type AutoKill struct {
 // Config parameterizes a Guard.
 type Config struct {
 	Allowlist      []string  // host patterns: exact or leading "*." wildcard
-	MaxRPS         int       // token-bucket rate ceiling
+	MaxRPS         int       // the most requests in any one second
 	MaxConcurrency int       // in-flight ceiling
 	AutoKill       *AutoKill // nil = automatic kill disabled
 }
@@ -46,15 +46,14 @@ type Guard struct {
 	mu sync.Mutex
 
 	allow    []string
-	maxRPS   float64
+	maxRPS   int
 	maxConc  int
 	autoKill *AutoKill
 
 	killed bool
 	reason string
 
-	tokens   float64
-	lastFill time.Time
+	out      *lastSecond
 	inFlight int
 
 	// rolling window of recent outcomes for the auto-kill policy (true = ok).
@@ -66,6 +65,13 @@ type Guard struct {
 	now func() time.Time
 }
 
+// lastSecond keeps when the requests of the last second went out: sent[first:].
+type lastSecond struct {
+	mu    sync.Mutex
+	sent  []time.Time
+	first int
+}
+
 // NewGuard builds a Guard from an explicit config.
 func NewGuard(cfg Config) (*Guard, error) {
 	if len(cfg.Allowlist) == 0 {
@@ -74,15 +80,13 @@ func NewGuard(cfg Config) (*Guard, error) {
 	if cfg.MaxRPS <= 0 || cfg.MaxConcurrency <= 0 {
 		return nil, fmt.Errorf("safety: MaxRPS and MaxConcurrency must be > 0")
 	}
-	now := time.Now
 	g := &Guard{
 		allow:    cfg.Allowlist,
-		maxRPS:   float64(cfg.MaxRPS),
+		maxRPS:   cfg.MaxRPS,
 		maxConc:  cfg.MaxConcurrency,
 		autoKill: cfg.AutoKill,
-		tokens:   float64(cfg.MaxRPS),
-		lastFill: now(),
-		now:      now,
+		out:      &lastSecond{},
+		now:      time.Now,
 	}
 	// The auto-kill window holds the most recent MinSamples outcomes so the
 	// error rate is rolling, not cumulative over the whole run.
@@ -113,7 +117,6 @@ func NewGuardForEnv(env domain.TargetEnv, autoKill *AutoKill, allowProd bool) (*
 func (g *Guard) setClock(f func() time.Time) {
 	g.mu.Lock()
 	g.now = f
-	g.lastFill = f()
 	g.mu.Unlock()
 }
 
@@ -135,25 +138,74 @@ func (g *Guard) AllowHost(target string) error {
 	return nil
 }
 
-// Reserve takes one rate token and one concurrency slot. The caller must call
+// Reserve lets one request out and takes one concurrency slot. The caller must call
 // Release when the request completes. It returns a *KilledError or *LimitError
 // when not permitted.
 func (g *Guard) Reserve() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if !g.killed && g.inFlight >= g.maxConc {
+		return &LimitError{Kind: "concurrency"}
+	}
+	if err := g.letOutLocked(); err != nil {
+		return err
+	}
+	g.inFlight++
+	return nil
+}
+
+// Again lets one more request out that belongs to one already under way, such as the one
+// that follows a redirect. It returns the same errors as Reserve.
+func (g *Guard) Again() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.letOutLocked()
+}
+
+// CountWith makes one limit of two: what one of the guards lets out counts for the other as well.
+// It is for what a run still has to send when its own guard is closed for good.
+func (g *Guard) CountWith(other *Guard) {
+	other.mu.Lock()
+	out := other.out
+	other.mu.Unlock()
+	g.mu.Lock()
+	g.out = out
+	g.mu.Unlock()
+}
+
+// aSecond is a little longer than one. The target counts when a request arrives, and one that
+// left in time can be held up a bit on its way.
+const aSecond = 1020 * time.Millisecond
+
+// letOutLocked keeps the promise that no second, whenever it begins, sees more than maxRPS
+// requests. A budget that fills up would let twice as many out after a quiet moment.
+func (g *Guard) letOutLocked() error {
 	if g.killed {
 		return &KilledError{g.reason}
 	}
-	g.refillLocked()
-	if g.inFlight >= g.maxConc {
-		return &LimitError{Kind: "concurrency"}
-	}
-	if g.tokens < 1 {
+	if !g.out.add(g.now, g.maxRPS) {
 		return &LimitError{Kind: "rps"}
 	}
-	g.tokens--
-	g.inFlight++
 	return nil
+}
+
+// add notes that a request goes out now, unless as many as there may be went out in the last
+// second.
+func (o *lastSecond) add(clock func() time.Time, most int) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	now := clock()
+	for o.first < len(o.sent) && now.Sub(o.sent[o.first]) >= aSecond {
+		o.first++
+	}
+	if len(o.sent)-o.first >= most {
+		return false
+	}
+	if o.first > len(o.sent)/2 {
+		o.sent, o.first = o.sent[:copy(o.sent, o.sent[o.first:])], 0
+	}
+	o.sent = append(o.sent, now)
+	return true
 }
 
 // Release returns a concurrency slot taken by Reserve.
@@ -163,19 +215,6 @@ func (g *Guard) Release() {
 		g.inFlight--
 	}
 	g.mu.Unlock()
-}
-
-func (g *Guard) refillLocked() {
-	now := g.now()
-	elapsed := now.Sub(g.lastFill).Seconds()
-	if elapsed <= 0 {
-		return
-	}
-	g.tokens += elapsed * g.maxRPS
-	if g.tokens > g.maxRPS {
-		g.tokens = g.maxRPS // burst capped at one second of rate
-	}
-	g.lastFill = now
 }
 
 // Kill trips the manual kill switch. Subsequent reservations are refused.

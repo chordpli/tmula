@@ -2,11 +2,7 @@ openapi: 3.0.0
 info:
   title: Shop API
   version: "1.0.0"
-  description: >
-    The demo "shop" API that the tmula examples target (server/examples/sample-api).
-    Import it from the web UI (Scenario card -> Import from OpenAPI / HAR) or with
-    `tmula init --from examples/imports/shop.openapi.yaml` to scaffold a runnable
-    scenario instead of hand-writing the graph + templates.
+  description: The shop of the examples (server/examples/sample-api).
 servers:
   - url: http://localhost:9000
 paths:

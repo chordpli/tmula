@@ -71,7 +71,7 @@ func TestExpandAuthMint(t *testing.T) {
 	if spec.Experiment.Params.AuthStrategy != domain.CredMint {
 		t.Errorf("experiment auth strategy = %q, want mint", spec.Experiment.Params.AuthStrategy)
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("expanded mint spec failed validation: %v", err)
 	}
 }
@@ -106,7 +106,7 @@ auth:
 	if spec.CredentialPool.Mint.Key.File != "signing-key.pem" {
 		t.Errorf("key file = %q", spec.CredentialPool.Mint.Key.File)
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("RS256 mint spec failed validation: %v", err)
 	}
 }

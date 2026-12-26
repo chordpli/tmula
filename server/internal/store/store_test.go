@@ -2,7 +2,9 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -75,81 +77,14 @@ func TestStatsCRUD(t *testing.T) {
 	}
 }
 
-func TestMetricsAppendAndCopy(t *testing.T) {
-	s := NewMemStore()
-	for i := 0; i < 3; i++ {
-		if err := s.AppendMetric(domain.MetricSample{RunID: "r1", StatusCode: 200 + i}); err != nil {
-			t.Fatalf("append: %v", err)
-		}
-	}
-	ms, _ := s.Metrics("r1")
-	if len(ms) != 3 || ms[0].StatusCode != 200 || ms[2].StatusCode != 202 {
-		t.Fatalf("metrics = %+v", ms)
-	}
-	// Returned slice is a copy: mutating it must not affect the store.
-	ms[0].StatusCode = 999
-	if again, _ := s.Metrics("r1"); again[0].StatusCode != 200 {
-		t.Error("Metrics should return a copy")
-	}
-	// Unknown run -> empty, not nil-deref.
-	if got, _ := s.Metrics("none"); len(got) != 0 {
-		t.Errorf("unknown run metrics = %v", got)
-	}
-}
-
-func TestMetricsAppendBatch(t *testing.T) {
-	s := NewMemStore()
-
-	// Empty batch is a no-op (and must not create the run key implicitly).
-	if err := s.AppendMetrics(nil); err != nil {
-		t.Fatalf("AppendMetrics(nil): %v", err)
-	}
-	if got, _ := s.Metrics("r1"); len(got) != 0 {
-		t.Fatalf("empty batch should add nothing, got %v", got)
-	}
-
-	// Batch spanning two runs lands in the right buckets, preserving order.
-	batch := []domain.MetricSample{
-		{RunID: "r1", StatusCode: 200},
-		{RunID: "r2", StatusCode: 500},
-		{RunID: "r1", StatusCode: 201},
-	}
-	if err := s.AppendMetrics(batch); err != nil {
-		t.Fatalf("AppendMetrics: %v", err)
-	}
-	r1, _ := s.Metrics("r1")
-	if len(r1) != 2 || r1[0].StatusCode != 200 || r1[1].StatusCode != 201 {
-		t.Fatalf("r1 metrics = %+v", r1)
-	}
-	if r2, _ := s.Metrics("r2"); len(r2) != 1 || r2[0].StatusCode != 500 {
-		t.Fatalf("r2 metrics = %+v", r2)
-	}
-
-	// A missing runId rejects the whole batch with no partial write.
-	bad := []domain.MetricSample{{RunID: "r1", StatusCode: 999}, {RunID: "", StatusCode: 1}}
-	if err := s.AppendMetrics(bad); err == nil {
-		t.Fatal("batch with empty runId should error")
-	}
-	if again, _ := s.Metrics("r1"); len(again) != 2 {
-		t.Fatalf("failed batch must not partially write, r1 = %+v", again)
-	}
-
-	// The caller's slice may be reused after the call: mutating it must not be
-	// observed by the store (AppendMetrics must not retain the input slice).
-	batch[0].StatusCode = -1
-	if r1, _ := s.Metrics("r1"); r1[0].StatusCode != 200 {
-		t.Errorf("store retained caller slice: r1[0] = %d", r1[0].StatusCode)
-	}
-}
-
 func TestFindings(t *testing.T) {
 	s := NewMemStore()
-	fs := []domain.Finding{{RunID: "r1", Category: domain.FindingContract, Severity: domain.SeverityCritical}}
+	fs := []domain.Finding{{RunID: "r1", Category: domain.FindingBreaks, Where: "pay"}}
 	if err := s.SaveFindings("r1", fs); err != nil {
 		t.Fatalf("save findings: %v", err)
 	}
 	got, _ := s.Findings("r1")
-	if len(got) != 1 || got[0].Category != domain.FindingContract {
+	if len(got) != 1 || got[0].Category != domain.FindingBreaks {
 		t.Fatalf("findings = %+v", got)
 	}
 }
@@ -159,8 +94,7 @@ func TestPersistenceRoundTrip(t *testing.T) {
 	_ = s.SaveExperiment(domain.Experiment{ID: "e1", Name: "smoke"})
 	_ = s.SaveRun(domain.RunExecution{ID: "r1", ExperimentID: "e1", Status: domain.RunCompleted})
 	_ = s.SaveStats("r1", obs.Stats{Total: 20, Errors: 1, P95: 7.5, StatusCounts: map[int]int{200: 20}})
-	_ = s.AppendMetric(domain.MetricSample{RunID: "r1", StatusCode: 200, LatencyMs: 12})
-	_ = s.SaveFindings("r1", []domain.Finding{{RunID: "r1", Category: domain.FindingThreshold}})
+	_ = s.SaveFindings("r1", []domain.Finding{{RunID: "r1", Category: domain.FindingLimit}})
 
 	path := filepath.Join(t.TempDir(), "snap.json")
 	if err := s.SaveToFile(path); err != nil {
@@ -179,9 +113,6 @@ func TestPersistenceRoundTrip(t *testing.T) {
 	}
 	if st, err := loaded.Stats("r1"); err != nil || st.Total != 20 || st.P95 != 7.5 || st.StatusCounts[200] != 20 {
 		t.Errorf("loaded stats = %+v, %v", st, err)
-	}
-	if ms, _ := loaded.Metrics("r1"); len(ms) != 1 || ms[0].LatencyMs != 12 {
-		t.Errorf("loaded metrics = %+v", ms)
 	}
 	if fs, _ := loaded.Findings("r1"); len(fs) != 1 {
 		t.Errorf("loaded findings = %+v", fs)
@@ -205,8 +136,9 @@ func TestReportSnapshotRoundTrip(t *testing.T) {
 		StatusCounts: map[int]int{200: 975, 500: 25}, P50: 5, P95: 40, P99: 95, Max: 250,
 	}
 	findings := []domain.Finding{
-		{RunID: "run-7", Category: domain.FindingAvailability, Severity: domain.SeverityCritical, Description: "saturated"},
-		{RunID: "run-7", Category: domain.FindingThreshold, Severity: domain.SeverityWarning, Description: "p95 high"},
+		{RunID: "run-7", Category: domain.FindingBreaks, Where: "pay", RPS: 36.4, Cause: "load", Count: 9, Calls: 20,
+			Text: domain.Text{"en": "POST /pay breaks", "ko": "POST /pay 단계가 무너져요"}},
+		{RunID: "run-7", Category: domain.FindingLimit, Where: "p95LatencyMs"},
 	}
 
 	src := NewMemStore()
@@ -243,26 +175,37 @@ func TestReportSnapshotRoundTrip(t *testing.T) {
 	if gotStats.Total != 1000 || gotStats.Errors != 25 || gotStats.P99 != 95 || gotStats.StatusCounts[500] != 25 {
 		t.Errorf("stats did not round-trip: %+v", gotStats)
 	}
-	if gotFindings, _ := dst.Findings(run.ID); len(gotFindings) != 2 || gotFindings[0].Severity != domain.SeverityCritical {
+	if gotFindings, _ := dst.Findings(run.ID); !reflect.DeepEqual(gotFindings, findings) {
 		t.Errorf("findings did not round-trip: %+v", gotFindings)
 	}
 }
 
-func TestConcurrentAppend(t *testing.T) {
+// TestSeveralRunsAtOnce: runs that end at the same time don't lose anything, while
+// somebody looks at the list.
+func TestSeveralRunsAtOnce(t *testing.T) {
 	s := NewMemStore()
-	const goroutines, each = 16, 100
+	const runs, docs = 16, 50
 	var wg sync.WaitGroup
-	for g := 0; g < goroutines; g++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < each; i++ {
-				_ = s.AppendMetric(domain.MetricSample{RunID: "r1", StatusCode: 200})
+	for r := range runs {
+		wg.Go(func() {
+			id := domain.ID(fmt.Sprintf("r%d", r))
+			_ = s.SaveRun(domain.RunExecution{ID: id})
+			for d := range docs {
+				_ = s.SaveDoc(id, fmt.Sprintf("doc%d", d), d)
+				_, _ = s.ListRuns(5)
 			}
-		}()
+		})
 	}
 	wg.Wait()
-	if ms, _ := s.Metrics("r1"); len(ms) != goroutines*each {
-		t.Fatalf("metrics = %d, want %d", len(ms), goroutines*each)
+	if list, _ := s.ListRuns(-1); len(list) != runs {
+		t.Errorf("%d runs, want %d", len(list), runs)
+	}
+	for r := range runs {
+		for d := range docs {
+			var got int
+			if err := s.Doc(domain.ID(fmt.Sprintf("r%d", r)), fmt.Sprintf("doc%d", d), &got); err != nil || got != d {
+				t.Fatalf("document %d of run %d = %d, %v", d, r, got, err)
+			}
+		}
 	}
 }

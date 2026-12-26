@@ -73,8 +73,7 @@ func TestConstantArrivalRateLaunchCount(t *testing.T) {
 			Arrival:         domain.ArrivalProfile{Shape: domain.RateConstant, PeakRate: rate},
 			DurationSeconds: secs,
 		},
-		Seed:  1,
-		RunID: "run-const",
+		Seed: 1,
 	}
 
 	res, err := s.Run(context.Background(), opts)
@@ -96,6 +95,87 @@ func TestConstantArrivalRateLaunchCount(t *testing.T) {
 	}
 	if res.Stats.Total != res.Launched {
 		t.Errorf("requests = %d, launched = %d, want equal (one request per session)", res.Stats.Total, res.Launched)
+	}
+}
+
+// lateClock is the clock of a busy computer: every wait ends later than it should.
+type lateClock struct {
+	*virtualClock
+	late time.Duration
+}
+
+func (c lateClock) Sleep(ctx context.Context, d time.Duration) bool {
+	if d > 0 {
+		d += c.late
+	}
+	return c.virtualClock.Sleep(ctx, d)
+}
+
+func TestABusyComputerSendsAsManyVisitorsAsPlanned(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	g, tmpls := oneNodeGraph()
+	const secs = 20
+	play := func(late time.Duration) (launched int, took time.Duration) {
+		clock := lateClock{newVirtualClock(time.Unix(0, 0)), late}
+		res, err := newScheduler(t, srv.URL, tmpls, WithClock(clock)).Run(context.Background(), Options{
+			Graph: g, Start: "a", MaxSteps: 2, Seed: 7,
+			Model: domain.WorkloadModel{
+				Kind:            domain.WorkloadOpen,
+				Arrival:         domain.ArrivalProfile{Shape: domain.RateRamp, StartRate: 5, PeakRate: 50, RampSeconds: secs},
+				DurationSeconds: secs,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Launched, clock.Now().Sub(time.Unix(0, 0))
+	}
+	planned, _ := play(0)
+	// Twenty milliseconds late is as long as the wait itself.
+	launched, took := play(20 * time.Millisecond)
+	if launched != planned || took > (secs+1)*time.Second {
+		t.Errorf("%d of %d visitors came, and the climb of %d s took %v", launched, planned, secs, took)
+	}
+}
+
+// TestTheCrowdMayComeLonger: whoever watches can ask for more of it, but only what was
+// planned comes without that.
+func TestTheCrowdMayComeLonger(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	g, tmpls := oneNodeGraph()
+	const secs, more = 10, 5
+	play := func(linger func(clock *virtualClock) bool) (launched, asked int) {
+		clock := newVirtualClock(time.Unix(0, 0))
+		opts := Options{
+			Graph: g, Start: "a", MaxSteps: 1, Seed: 1,
+			Model: domain.WorkloadModel{Kind: domain.WorkloadOpen, DurationSeconds: secs,
+				Arrival: domain.ArrivalProfile{Shape: domain.RateConstant, PeakRate: 50}},
+		}
+		if linger != nil {
+			opts.Linger = func() bool {
+				asked++
+				if clock.Now().Before(time.Unix(secs, 0)) {
+					t.Error("asked before the time was up")
+				}
+				return linger(clock)
+			}
+		}
+		res, err := newScheduler(t, srv.URL, tmpls, WithClock(clock)).Run(context.Background(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Launched, asked
+	}
+	plain, _ := play(nil)
+	refused, asked := play(func(*virtualClock) bool { return false })
+	if refused != plain || asked != 1 {
+		t.Errorf("%d visitors came although %d were planned, and it was asked %d times", refused, plain, asked)
+	}
+	longer, _ := play(func(c *virtualClock) bool { return c.Now().Before(time.Unix(secs+more, 0)) })
+	if extra := longer - plain; extra < 50*more*8/10 || extra > 50*more*12/10 {
+		t.Errorf("%d visitors more came in %d seconds more, want about %d", extra, more, 50*more)
 	}
 }
 
@@ -137,8 +217,7 @@ func TestRampLaunchesMoreLaterThanEarlier(t *testing.T) {
 			},
 			DurationSeconds: 1, // ~1s arrival window (dur gives sessions time to land)
 		},
-		Seed:  7,
-		RunID: "run-ramp",
+		Seed: 7,
 	}
 
 	res, err := s.Run(context.Background(), opts)
@@ -191,8 +270,7 @@ func TestBackPressureCapsConcurrency(t *testing.T) {
 			DurationSeconds: 1,
 			MaxConcurrency:  cap,
 		},
-		Seed:  3,
-		RunID: "run-bp",
+		Seed: 3,
 	}
 
 	res, err := s.Run(context.Background(), opts)
@@ -229,14 +307,16 @@ func TestThinkTimeDelaysSession(t *testing.T) {
 	}
 
 	start := time.Now()
-	results, err := runner.RunSession(context.Background(), g, "a", 5,
-		load.VirtualUser{ID: "u"}, 1, think)
+	requests := 0
+	err := runner.Walk(context.Background(), load.Session{
+		Graph: g, Start: "a", MaxSteps: 5, User: load.VirtualUser{ID: "u"}, Seed: 1, Think: think,
+	}, func(load.StepResult) { requests++ })
 	elapsed := time.Since(start)
 	if err != nil {
-		t.Fatalf("RunSession: %v", err)
+		t.Fatalf("Walk: %v", err)
 	}
-	if len(results) != 2 {
-		t.Fatalf("results = %d, want 2 (a then b)", len(results))
+	if requests != 2 {
+		t.Fatalf("requests = %d, want 2 (a then b)", requests)
 	}
 	if elapsed < minMs*time.Millisecond {
 		t.Errorf("session took %v, want >= %dms (think time)", elapsed, minMs)
@@ -254,54 +334,6 @@ func TestThinkFuncRange(t *testing.T) {
 	}
 	if thinkFunc(domain.ThinkTime{}, 1) != nil {
 		t.Error("zero think range should yield nil (no pause)")
-	}
-}
-
-// TestFindingsParityWithClosedPath runs the same failing SUT through both the
-// closed path (load.Runner.Run recorded exactly as internal/api executeLocal does)
-// and the open scheduler, and asserts they surface the same finding categories.
-func TestFindingsParityWithClosedPath(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError) // 5xx on the happy path
-	}))
-	defer srv.Close()
-
-	g, tmpls := twoNodeGraph()
-	cfg := obs.ClassifyConfig{ErrorRateThreshold: 0.2, AvailabilityRun: 5}
-
-	// Closed reference: a fixed pool, recorded the way the production closed path
-	// records (collector + aggregator keyed by node id, same error class).
-	closedCats := closedFindingCategories(t, srv.URL, g, tmpls, cfg)
-
-	// Open path: the scheduler against the identical SUT.
-	s := newScheduler(t, srv.URL, tmpls)
-	res, err := s.Run(context.Background(), Options{
-		Graph:    g,
-		Start:    "a",
-		MaxSteps: 5,
-		Model: domain.WorkloadModel{
-			Kind:            domain.WorkloadOpen,
-			Arrival:         domain.ArrivalProfile{Shape: domain.RateConstant, PeakRate: 300},
-			DurationSeconds: 1,
-		},
-		Seed:     5,
-		RunID:    "run-open",
-		Classify: cfg,
-	})
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	openCats := categorySet(res.Findings)
-
-	if len(openCats) == 0 {
-		t.Fatal("open run produced no findings against a failing SUT")
-	}
-	if !equalCategorySets(closedCats, openCats) {
-		t.Errorf("finding categories differ: closed=%v open=%v", closedCats, openCats)
-	}
-	// A 5xx on the non-mutated happy path is a contract violation either way.
-	if !openCats[domain.FindingContract] {
-		t.Errorf("expected a contract finding for 5xx happy path, got %v", openCats)
 	}
 }
 
@@ -332,8 +364,7 @@ func TestCancellationStopsPromptly(t *testing.T) {
 			Arrival:         domain.ArrivalProfile{Shape: domain.RateConstant, PeakRate: 50},
 			DurationSeconds: 60, // would run a full minute if not cancelled
 		},
-		Seed:  1,
-		RunID: "run-cancel",
+		Seed: 1,
 	})
 	elapsed := time.Since(start)
 	if err != nil {
@@ -379,8 +410,7 @@ func TestSetupErrorsFailRunLoudly(t *testing.T) {
 			Arrival:         domain.ArrivalProfile{Shape: domain.RateConstant, PeakRate: 50},
 			DurationSeconds: 1,
 		},
-		Seed:  1,
-		RunID: "run-misconfig",
+		Seed: 1,
 	})
 
 	if err == nil {
@@ -422,7 +452,6 @@ func TestProvidedCollectorIsTheLiveSink(t *testing.T) {
 			DurationSeconds: 2,
 		},
 		Seed:      1,
-		RunID:     "run-sink",
 		Collector: sink,
 	})
 	if err != nil {
@@ -478,8 +507,7 @@ func TestSegmentsSplitTrafficByWeight(t *testing.T) {
 			Arrival:         domain.ArrivalProfile{Shape: domain.RateConstant, PeakRate: 400},
 			DurationSeconds: 4,
 		},
-		Seed:  7,
-		RunID: "run-segments",
+		Seed: 7,
 		Segments: []domain.Segment{
 			{Name: "heavy", Weight: 3, Start: "a"},
 			{Name: "light", Weight: 1, Start: "b"},
@@ -530,146 +558,46 @@ func TestRunRejectsInvalidSegments(t *testing.T) {
 	}
 }
 
-// --- helpers ---
-
-// closedFindingCategories runs a fixed pool of users through the closed runner
-// and classifies findings using the SAME recording the control-plane closed path
-// uses (internal/api Server.executeLocal): collector.Record + an aggregator
-// observation keyed by the node id with the matching error class.
-func closedFindingCategories(t *testing.T, baseURL string, g domain.ScenarioGraph, tmpls map[domain.ID]domain.APITemplate, cfg obs.ClassifyConfig) map[domain.FindingCategory]bool {
-	t.Helper()
-	runner := load.NewRunner(load.NewRESTAdapter(2*time.Second), baseURL, tmpls)
-	users := make([]load.VirtualUser, 30)
-	for i := range users {
-		users[i] = load.VirtualUser{ID: "vu"}
-	}
-	results, err := runner.Run(context.Background(), g, "a", 5, users, 5)
+// TestEveryRequestIsKeptWithItsOwnTime: the analysis works out from the observations at
+// what load a step gave way, so each needs the moment it was answered, not that of the
+// visit it belongs to.
+func TestEveryRequestIsKeptWithItsOwnTime(t *testing.T) {
+	const pause = 40 * time.Millisecond
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/b" {
+			time.Sleep(pause)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	g, tmpls := twoNodeGraph()
+	agg := obs.NewAggregator()
+	res, err := newScheduler(t, srv.URL, tmpls).Run(context.Background(), Options{
+		Graph: g, Start: "a", MaxSteps: 5, Seed: 5, Phase: "crowd", Aggregator: agg,
+		Model: domain.WorkloadModel{
+			Kind:            domain.WorkloadOpen,
+			Arrival:         domain.ArrivalProfile{Shape: domain.RateConstant, PeakRate: 60},
+			DurationSeconds: 1,
+		},
+	})
 	if err != nil {
-		t.Fatalf("closed run: %v", err)
+		t.Fatal(err)
 	}
-	agg := obs.NewAggregator()
-	ts := time.Now()
-	for _, sr := range results {
-		agg.Add(obs.RequestObservation{
-			APIID:      sr.NodeID,
-			StatusCode: sr.Resp.StatusCode,
-			LatencyMs:  sr.Resp.LatencyMs,
-			ErrorClass: errorClass(sr),
-			TS:         ts,
-		})
+	visits := make(map[string][]obs.RequestObservation)
+	for _, o := range agg.Observations() {
+		visits[o.SessionID] = append(visits[o.SessionID], o)
 	}
-	return categorySet(agg.Classify("run-closed", cfg))
-}
-
-func categorySet(findings []domain.Finding) map[domain.FindingCategory]bool {
-	out := map[domain.FindingCategory]bool{}
-	for _, f := range findings {
-		out[f.Category] = true
+	if len(visits) != res.Launched || res.Launched == 0 {
+		t.Fatalf("%d visits were launched, %d are known", res.Launched, len(visits))
 	}
-	return out
-}
-
-func equalCategorySets(a, b map[domain.FindingCategory]bool) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k := range a {
-		if !b[k] {
-			return false
+	for id, v := range visits {
+		switch {
+		case len(v) != 2 || v[0].APIID != "a" || v[1].APIID != "b" || v[1].StatusCode != http.StatusServiceUnavailable:
+			t.Errorf("%s: got %+v, want a, then a failing b", id, v)
+		case v[1].TS.Sub(v[0].TS) < pause:
+			t.Errorf("%s: b took %v, but is timed %v after a", id, pause, v[1].TS.Sub(v[0].TS))
+		case v[0].Phase != "crowd" || v[0].UserIndex != v[1].UserIndex || v[0].UserIndex < 1:
+			t.Errorf("%s: the visit can't be found again: %+v", id, v[0])
 		}
 	}
-	return true
-}
-
-// down/up build one session step result for the same API "pay": a 503 counts as
-// unavailable, a 200 resets the consecutive-failure run.
-func down() load.StepResult {
-	return load.StepResult{NodeID: "pay", Resp: load.Response{StatusCode: 503}}
-}
-func up() load.StepResult {
-	return load.StepResult{NodeID: "pay", Resp: load.Response{StatusCode: 200}}
-}
-
-// TestRecordStampsPerResultRevealsAvailability proves the recording path stamps
-// each observation with its OWN completion time (now() is read per result), not a
-// single frozen run/session timestamp. The results arrive interleaved so that
-// walking them in arrival order resets the failure run on every success and never
-// reaches the threshold; only the per-result timestamps (failures stamped earlier
-// than the successes that separate them) expose the contiguous 5-long streak.
-//
-// This is non-vacuous: reverting record to stamp one fixed ts for the whole slice
-// makes every observation equal-timed, so classifyAvailability's stable tie-break
-// preserves the arrival interleave, the max run stays 1, and the availability
-// finding disappears — failing this test.
-func TestRecordStampsPerResultRevealsAvailability(t *testing.T) {
-	base := time.Unix(1000, 0)
-	at := func(sec int) time.Time { return base.Add(time.Duration(sec) * time.Second) }
-
-	// Arrival (slice) order: down,up,down,up,... — by arrival the run never exceeds 1.
-	results := []load.StepResult{
-		down(), up(), down(), up(), down(), up(), down(), up(), down(), up(),
-	}
-	// Per-result completion times, consumed in slice order by record's now(). The
-	// five downs land at ts 1..5 (contiguous in time); the five ups land at ts
-	// 100..104 (all later). So timestamp order is down,down,down,down,down,up,...
-	stamps := []time.Time{
-		at(100), at(1), at(101), at(2), at(102),
-		at(3), at(103), at(4), at(104), at(5),
-	}
-	if len(stamps) != len(results) {
-		t.Fatalf("test setup: %d stamps for %d results", len(stamps), len(results))
-	}
-	i := 0
-	now := func() time.Time {
-		ts := stamps[i]
-		i++
-		return ts
-	}
-
-	collector := obs.NewCollector()
-	agg := obs.NewAggregator()
-	record(collector, agg, results, "", 0, now)
-	if i != len(results) {
-		t.Fatalf("now() called %d times, want one per result (%d)", i, len(results))
-	}
-
-	cfg := obs.ClassifyConfig{AvailabilityRun: 5}
-	got := findingCategoryCount(agg.Classify("r", cfg), domain.FindingAvailability)
-	if got != 1 {
-		t.Fatalf("per-result timestamps should reveal the 5-long availability streak hidden by arrival interleave, got %d availability findings", got)
-	}
-}
-
-// TestRecordReadsClockPerResult asserts record reads now() exactly once per
-// result rather than once for the whole slice — the direct signal that TS is
-// stamped per observation (its completion time) and no longer frozen per session.
-// A frozen-ts implementation reads the clock zero or one time regardless of the
-// result count, so this count check fails it.
-func TestRecordReadsClockPerResult(t *testing.T) {
-	results := []load.StepResult{up(), down(), up(), down(), up()}
-	calls := 0
-	base := time.Unix(2000, 0)
-	now := func() time.Time {
-		ts := base.Add(time.Duration(calls) * time.Millisecond) // strictly increasing
-		calls++
-		return ts
-	}
-	collector := obs.NewCollector()
-	agg := obs.NewAggregator()
-	record(collector, agg, results, "", 0, now)
-	if calls != len(results) {
-		t.Fatalf("now() read %d times, want one read per result (%d): TS is not stamped per result", calls, len(results))
-	}
-}
-
-// findingCategoryCount tallies findings of one category (local to the workload
-// white-box tests; obs.findingsByCategory is unexported in its own package).
-func findingCategoryCount(fs []domain.Finding, cat domain.FindingCategory) int {
-	n := 0
-	for _, f := range fs {
-		if f.Category == cat {
-			n++
-		}
-	}
-	return n
 }

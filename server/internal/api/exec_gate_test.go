@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"os"
 	"strings"
 	"testing"
@@ -87,7 +86,7 @@ func pollRun(t *testing.T, srv *Server, runID domain.ID, timeout time.Duration) 
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for {
-		rep, ok := srv.Report(runID)
+		rep, ok := srv.reportFor(runID)
 		if !ok {
 			t.Fatalf("run %s not found", runID)
 		}
@@ -99,37 +98,5 @@ func pollRun(t *testing.T, srv *Server, runID domain.ID, timeout time.Duration) 
 			t.Fatalf("run did not finish within %s (last status %q)", timeout, rep.Run.Status)
 		}
 		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// TestReproduceExecRejectedWithoutOptIn proves the exec opt-in gate ALSO guards the
-// reproduce path, not just StartRun: sessionUser — which builds the credential provider
-// and would RUN the operator's command for an exec finding — refuses without the opt-in.
-// A scenario merely declaring exec must never execute a command on reproduce either.
-func TestReproduceExecRejectedWithoutOptIn(t *testing.T) {
-	srv := NewServer(load.NewRESTAdapter(2 * time.Second)) // allowExec defaults to false
-	spec := specAuth("http://127.0.0.1:0", 1, execPool())
-	_, err := srv.sessionUser(context.Background(), spec, domain.EvidenceSession{SessionID: "s", UserIndex: 0}, nil)
-	if err == nil {
-		t.Fatal("reproduce of an exec run without the opt-in must be rejected")
-	}
-	msg := strings.ToLower(err.Error())
-	if !strings.Contains(msg, "exec") || !strings.Contains(msg, "allow") {
-		t.Errorf("rejection should explain the exec opt-in, got %q", err.Error())
-	}
-}
-
-// TestReproduceExecAllowedWithOptIn confirms the gate does NOT block reproduce once the
-// operator opted in: sessionUser proceeds past the gate, builds the exec provider, and
-// Acquires a command-minted credential for the replayed principal.
-func TestReproduceExecAllowedWithOptIn(t *testing.T) {
-	srv := NewServer(load.NewRESTAdapter(2*time.Second), WithAllowExec(true))
-	spec := specAuth("http://127.0.0.1:0", 1, execPool())
-	user, err := srv.sessionUser(context.Background(), spec, domain.EvidenceSession{SessionID: "s", UserIndex: 0}, nil)
-	if err != nil {
-		t.Fatalf("reproduce WITH the opt-in should proceed: %v", err)
-	}
-	if user.Cred.Secret == "" {
-		t.Error("expected a command-minted credential on the reproduce user")
 	}
 }

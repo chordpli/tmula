@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,7 +20,7 @@ import (
 // It searches the response JSON for the first non-empty string value whose key
 // matches a ranked token-key list (and a ranked subject-key list), case-insensitive,
 // walking nested objects up to maxDetectDepth. When the body carries no recognizable
-// token it falls back to a credential-shaped Set-Cookie (session/token/jwt/auth/sid).
+// token it falls back to the cookie that looks most like a login, see tokenFromCookies.
 // An explicit body token always beats a cookie. It reuses load's dotted-path
 // convention (lookupJSONPath) for the nested ranked paths so detection and explicit
 // extraction agree on what a path means.
@@ -33,9 +35,8 @@ func DetectCredential(body []byte, setCookie []string) (token, subject string) {
 // DetectCredentialSource is DetectCredential plus a machine-readable label of WHERE the
 // token came from: "body:<key>" (the response JSON key/path that matched) or
 // "cookie:<name>" (the credential-shaped Set-Cookie that carried it). The label is empty
-// when no token was detected. It is the seam both the auto-capture LOG (which names the
-// source, never the value — see LogAutoCaptureSource) and the preflight endpoint's
-// tokenSource field read, so the two agree on how a token's origin is described.
+// when no token was detected. It is for the log, which names the source and never the
+// value, see LogAutoCaptureSource.
 //
 // AD-011: the token is a secret; the source label is NOT (it is a key/cookie NAME), so it
 // is safe to log and return in a report.
@@ -44,7 +45,7 @@ func DetectCredentialSource(body []byte, setCookie []string) (token, subject, so
 	if err := json.Unmarshal(body, &root); err != nil {
 		// Not JSON (an HTML error page, a bare cookie response): the body yields
 		// nothing, but a Set-Cookie may still carry a session token.
-		if v, name := tokenFromCookiesWithName(setCookie); v != "" {
+		if v, name := tokenFromCookies(setCookie); v != "" {
 			return v, "", "cookie:" + name
 		}
 		return "", "", ""
@@ -55,17 +56,24 @@ func DetectCredentialSource(body []byte, setCookie []string) (token, subject, so
 		return token, subject, "body:" + key
 	}
 	// No body token: a Set-Cookie session cookie is the fallback source.
-	if v, name := tokenFromCookiesWithName(setCookie); v != "" {
+	if v, name := tokenFromCookies(setCookie); v != "" {
 		return v, subject, "cookie:" + name
 	}
 	return "", subject, ""
 }
+
+// FromCookie reports whether a source, as DetectCredentialSource tells it, is a cookie.
+func FromCookie(source string) bool { return strings.HasPrefix(source, "cookie:") }
+
+var loggedSources sync.Map
 
 // LogAutoCaptureSource emits ONE slog.Info line naming where an auto-detected token came
 // from — the response body key, or the Set-Cookie name — and NEVER the token value. It is
 // the visibility seam so an operator who never wrote an explicit capture can still see how
 // tmula authenticated (and, for a cookie token, how to replay it as a Cookie header). An
 // empty source (no auto-detection, e.g. an explicit capture path won) logs nothing.
+//
+// A source is logged once per process, however many visitors sign in.
 func LogAutoCaptureSource(source string) {
 	if source == "" {
 		return
@@ -74,11 +82,15 @@ func LogAutoCaptureSource(source string) {
 	if !ok {
 		return
 	}
+	// Every visitor signs in; saying it once is enough.
+	if _, said := loggedSources.LoadOrStore(source, true); said {
+		return
+	}
 	switch kind {
 	case "body":
 		slog.Info(fmt.Sprintf("auth: token auto-detected from response body key %q", name))
 	case "cookie":
-		slog.Info(fmt.Sprintf("auth: token auto-detected from Set-Cookie %q — replay it with a 'Cookie: %s={{.token}}' header if your API expects a cookie", name, name))
+		slog.Info(fmt.Sprintf("auth: token auto-detected from Set-Cookie %q, which goes along as a cookie", name))
 	}
 }
 
@@ -169,7 +181,8 @@ var expiresInKeys = []string{
 }
 
 // subjectKeys is the ranked list of (case-insensitive) keys whose string value is
-// taken as the non-sensitive subject (a principal id for evidence/teardown).
+// taken for the name of whoever logged in. It is a guess, good enough to show, or to fill
+// {{.subject}} in a request. No account is ever deleted by it, see SignupFlow.SubjectVar.
 var subjectKeys = []string{
 	"username",
 	"user_name",
@@ -321,51 +334,41 @@ func stringAtPath(root any, path string) string {
 // as the token when the body carries none.
 var cookieTokenNames = []string{"session", "token", "jwt", "auth", "sid"}
 
-// tokenFromCookies scans Set-Cookie header values for the first credential-shaped
-// cookie (name containing session/token/jwt/auth/sid) and returns its value. It
-// parses only the name=value pair, ignoring attributes (Path, HttpOnly, …).
-func tokenFromCookies(setCookie []string) string {
-	v, _ := tokenFromCookiesWithName(setCookie)
-	return v
+// notForLogin reports whether a cookie of that name proves where a request comes from, and not
+// from whom. Such a cookie comes along with a login that was turned down, too.
+func notForLogin(name string) bool {
+	return slices.ContainsFunc([]string{"csrf", "xsrf", "forgery"}, func(part string) bool {
+		return strings.Contains(strings.ToLower(name), part)
+	})
 }
 
-// tokenFromCookiesWithName is tokenFromCookies plus the matched cookie NAME, so a caller
-// can report which Set-Cookie carried the session token (never the value). It returns
-// ("","") when no credential-shaped cookie is present.
-func tokenFromCookiesWithName(setCookie []string) (value, name string) {
+// tokenFromCookies returns the cookie that shows who somebody is, or "" for both. That is
+// the first one whose name says so, or else the first one that the scripts of a page may not
+// read. The name is for telling people where the token came from; the value never shows up
+// anywhere.
+func tokenFromCookies(setCookie []string) (value, name string) {
 	for _, raw := range setCookie {
-		n, v := parseCookieNameValue(raw)
-		if v == "" {
-			continue
-		}
-		lower := strings.ToLower(n)
-		for _, want := range cookieTokenNames {
-			if strings.Contains(lower, want) {
-				return v, n
-			}
+		c := parseCookie(raw)
+		in := func(part string) bool { return strings.Contains(strings.ToLower(c.Name), part) }
+		switch {
+		case c.Value == "", c.MaxAge < 0, notForLogin(c.Name):
+		case slices.ContainsFunc(cookieTokenNames, in):
+			return c.Value, c.Name
+		case value == "" && c.HttpOnly:
+			value, name = c.Value, c.Name
 		}
 	}
-	return "", ""
+	return value, name
 }
 
-// parseCookieNameValue extracts the name and value from a single Set-Cookie header
-// value, dropping the attributes after the first ';'. It uses net/http's own cookie
-// parser so quoting and trimming match how a browser would read the cookie.
-func parseCookieNameValue(raw string) (name, value string) {
-	header := http.Header{}
-	header.Add("Set-Cookie", raw)
-	resp := http.Response{Header: header}
-	for _, c := range resp.Cookies() {
-		return c.Name, c.Value
+// parseCookie reads a Set-Cookie header with net/http's own parser, so quoting and trimming
+// match how a browser would read the cookie. What that rejects, such as a name it considers
+// invalid, still yields the name and the value.
+func parseCookie(raw string) *http.Cookie {
+	if c, err := http.ParseSetCookie(raw); err == nil {
+		return c
 	}
-	// Fall back to a manual split if the stdlib rejected the cookie (e.g. a name it
-	// considers invalid) so a slightly off-spec Set-Cookie still yields a token.
-	pair := raw
-	if i := strings.IndexByte(pair, ';'); i >= 0 {
-		pair = pair[:i]
-	}
-	if eq := strings.IndexByte(pair, '='); eq >= 0 {
-		return strings.TrimSpace(pair[:eq]), strings.TrimSpace(pair[eq+1:])
-	}
-	return "", ""
+	pair, _, _ := strings.Cut(raw, ";")
+	name, value, _ := strings.Cut(pair, "=")
+	return &http.Cookie{Name: strings.TrimSpace(name), Value: strings.TrimSpace(value)}
 }

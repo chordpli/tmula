@@ -37,7 +37,7 @@ func TestPrewarmLoginErrorNamesSubjectAndTarget(t *testing.T) {
 		t.Fatalf("status = %q, want failed (a login that 401s must fail the run)", rep.Run.Status)
 	}
 	msg := rep.Run.KillReason
-	for _, needle := range []string{`subject "alice"`, "POST /login", "401", "user 0"} {
+	for _, needle := range []string{`signing in as "alice" failed`, "POST /login", "401"} {
 		if !strings.Contains(msg, needle) {
 			t.Errorf("enriched login error should mention %q, got %q", needle, msg)
 		}
@@ -69,8 +69,8 @@ func TestPrewarmLoginErrorFlagsReplaceMe(t *testing.T) {
 		t.Fatalf("status = %q, want failed", rep.Run.Status)
 	}
 	msg := rep.Run.KillReason
-	if !strings.Contains(msg, "REPLACE_ME_PASSWORD") && !strings.Contains(msg, "REPLACE_ME_* placeholder") {
-		t.Errorf("error should flag the unfilled placeholder, got %q", msg)
+	if ko := rep.Run.KillText[domain.Korean]; !strings.Contains(msg, "REPLACE_ME") || !strings.Contains(ko, "REPLACE_ME") || !strings.Contains(ko, "401") {
+		t.Errorf("error should flag the unfilled placeholder in both languages, got %q and %q", msg, ko)
 	}
 	if !strings.Contains(msg, "--auth-source") {
 		t.Errorf("error should offer the --auth-source escape, got %q", msg)

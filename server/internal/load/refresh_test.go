@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/chordpli/tmula/server/internal/domain"
-	"github.com/chordpli/tmula/server/internal/obs"
 )
 
 // oneNodeAuth builds a single-request flow whose template echoes the bearer token,
@@ -66,16 +65,15 @@ func TestRefreshRecovers401EmitsOneObservation(t *testing.T) {
 	if res.Resp.StatusCode != http.StatusOK {
 		t.Errorf("emitted result status = %d, want 200 (the retry)", res.Resp.StatusCode)
 	}
-	if res.ErrorClass != "" {
-		t.Errorf("recovered result carries class %q, want empty (it succeeded)", res.ErrorClass)
+	if res.Class() != "" {
+		t.Errorf("recovered result carries class %q, want empty (it succeeded)", res.Class())
 	}
 }
 
-// TestRefreshExhaustedTags401AuthRefresh covers the exhausted path: the retry still
-// 401s (the refresh did not recover), so exactly one result is emitted and it
-// carries the auth-refresh class, which makes obs.failed() ignore it while a plain
-// 401 stays a failure.
-func TestRefreshExhaustedTags401AuthRefresh(t *testing.T) {
+// TestAnUselessRefreshIsAFailure: the server doesn't take the new login either. These
+// answers used to be left out of the numbers, and a server at which half of the requests
+// ended in a 401 was said to have held.
+func TestAnUselessRefreshIsAFailure(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized) // always 401: refresh never recovers
 	}))
@@ -109,14 +107,13 @@ func TestRefreshExhaustedTags401AuthRefresh(t *testing.T) {
 	if res.Resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("emitted status = %d, want 401", res.Resp.StatusCode)
 	}
-	if res.ErrorClass != obs.ErrorClassAuthRefresh {
-		t.Errorf("exhausted 401 class = %q, want %q", res.ErrorClass, obs.ErrorClassAuthRefresh)
+	if res.Class() != "" {
+		t.Errorf("class = %q, want none: it is a plain 401", res.Class())
 	}
 }
 
 // TestPlain401WithoutRefresherStaysFailure proves a 401 with NO refresher is
-// untouched: no retry, no auth-refresh class — it is a plain failure exactly as
-// before this path existed.
+// untouched: no retry.
 func TestPlain401WithoutRefresherStaysFailure(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -135,18 +132,17 @@ func TestPlain401WithoutRefresherStaysFailure(t *testing.T) {
 	if len(results) != 1 {
 		t.Fatalf("plain 401 emitted %d results, want 1", len(results))
 	}
-	if results[0].ErrorClass != "" {
-		t.Errorf("plain 401 carries class %q, want empty (no refresher)", results[0].ErrorClass)
+	if results[0].Class() != "" {
+		t.Errorf("plain 401 carries class %q, want empty (no refresher)", results[0].Class())
 	}
 	if results[0].Resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("plain 401 status = %d, want 401", results[0].Resp.StatusCode)
 	}
 }
 
-// TestRefreshFailureTags401AuthRefresh covers a refresh that itself errors (the
-// login endpoint is down): the original 401 is emitted once, tagged auth-refresh,
-// and no retry is sent.
-func TestRefreshFailureTags401AuthRefresh(t *testing.T) {
+// TestAFailedRefreshLeavesThe401 covers a refresh that itself errors (the login
+// endpoint is down): the original 401 is emitted once and no retry is sent.
+func TestAFailedRefreshLeavesThe401(t *testing.T) {
 	var hits int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		atomic.AddInt64(&hits, 1)
@@ -169,8 +165,8 @@ func TestRefreshFailureTags401AuthRefresh(t *testing.T) {
 	if len(results) != 1 {
 		t.Fatalf("failed-refresh 401 emitted %d results, want 1", len(results))
 	}
-	if results[0].ErrorClass != obs.ErrorClassAuthRefresh {
-		t.Errorf("failed-refresh 401 class = %q, want %q", results[0].ErrorClass, obs.ErrorClassAuthRefresh)
+	if results[0].Class() != "" || results[0].Resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("status %d, class %q, want a plain 401", results[0].Resp.StatusCode, results[0].Class())
 	}
 	// One original request, no retry (refresh failed before any retry).
 	if n := atomic.LoadInt64(&hits); n != 1 {

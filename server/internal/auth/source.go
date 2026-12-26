@@ -32,6 +32,21 @@ const (
 	Tokens Format = "tokens"
 )
 
+// FormatOf is the format of a source for which nobody has said it: the one that the name of
+// the file tells, else the usual one. A variable has no name that tells.
+func FormatOf(given Format, file string, usual Format) Format {
+	if given != "" {
+		return given
+	}
+	switch strings.ToLower(filepath.Ext(file)) {
+	case ".csv":
+		return CSV
+	case ".jsonl", ".ndjson":
+		return JSONL
+	}
+	return usual
+}
+
 // credSourceMaxBytes caps how much a file source will read by default (512 MiB).
 // A JWT is ~1 KiB, so a hundreds-of-thousands-of-accounts JSONL pool runs to
 // hundreds of MB; parsing is streaming (ParseReader), so the cap bounds a
@@ -102,7 +117,7 @@ func parseCSV(r io.Reader) ([]domain.Credential, error) {
 		return nil, fmt.Errorf("auth: csv credential source needs a \"token\" column header")
 	}
 	var out []domain.Credential
-	for {
+	for row := 2; ; row++ {
 		rec, err := cr.Read()
 		if err == io.EOF {
 			break
@@ -111,7 +126,7 @@ func parseCSV(r io.Reader) ([]domain.Credential, error) {
 			return nil, fmt.Errorf("auth: parse csv: %w", err)
 		}
 		if tokenIdx >= len(rec) {
-			return nil, fmt.Errorf("auth: csv row %v is missing its token column", rec)
+			return nil, fmt.Errorf("auth: row %d of the csv has no token", row)
 		}
 		var subject string
 		if subjectIdx >= 0 && subjectIdx < len(rec) {
@@ -373,13 +388,13 @@ func (g *GeneratorSource) Load(_ context.Context) ([]domain.Credential, error) {
 		if g.subject != nil {
 			s, err := execTemplate(g.subject, data)
 			if err != nil {
-				return nil, fmt.Errorf("auth: usersPattern credential %d: render subject: %w (only {{.userIndex}} is available in usersPattern templates)", i, err)
+				return nil, fmt.Errorf("auth: usersPattern credential %d: render subject: %w (usersPattern templates know only {{.userIndex}}, which counts from 0)", i, err)
 			}
 			subject = s
 		}
 		secret, err := execTemplate(g.secret, data)
 		if err != nil {
-			return nil, fmt.Errorf("auth: usersPattern credential %d: render secret: %w (only {{.userIndex}} is available in usersPattern templates)", i, err)
+			return nil, fmt.Errorf("auth: usersPattern credential %d: render secret: %w (usersPattern templates know only {{.userIndex}}, which counts from 0)", i, err)
 		}
 		out = append(out, domain.Credential{Subject: subject, Secret: secret})
 	}
@@ -390,7 +405,7 @@ func (g *GeneratorSource) Load(_ context.Context) ([]domain.Credential, error) {
 // file path or an env-var name plus its format). A file reference is rooted at
 // root and confined to it by FileSource's containment/symlink/size guards; root
 // is the resolver's working directory (an empty root falls back to "."). It is
-// the seam a worker (or the reproduce path) uses to turn the reference it
+// the seam a worker uses to turn the reference it
 // received off the wire into a loadable pool, so the same index-deterministic
 // PoolProvider can be reconstructed wherever the reference travels — never the
 // secrets it resolves to.

@@ -97,7 +97,8 @@ func (c *Coordinator) DistributeInto(ctx context.Context, spec ShardSpec, totalU
 		return obs.Stats{}, fmt.Errorf("cluster: distribute: totalUsers must be > 0")
 	}
 
-	specJSON, err := encodeSpec(spec)
+	assignments := splitUsers(totalUsers, len(c.workers))
+	specs, err := encodeShares(spec, len(assignments))
 	if err != nil {
 		return obs.Stats{}, err
 	}
@@ -108,7 +109,6 @@ func (c *Coordinator) DistributeInto(ctx context.Context, spec ShardSpec, totalU
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	assignments := splitUsers(totalUsers, len(c.workers))
 	collector := obs.NewCollector()
 
 	var (
@@ -131,7 +131,7 @@ func (c *Coordinator) DistributeInto(ctx context.Context, spec ShardSpec, totalU
 		go func(idx int, worker clusterpb.ClusterServiceClient, a shardAssignment) {
 			defer wg.Done()
 			req := &clusterpb.RunShardRequest{
-				SpecJson:   specJSON,
+				SpecJson:   specs[idx],
 				UserOffset: int32(a.Offset),
 				UserCount:  int32(a.Count),
 				Seed:       spec.Seed,
@@ -139,7 +139,7 @@ func (c *Coordinator) DistributeInto(ctx context.Context, spec ShardSpec, totalU
 				StartNode:  string(spec.Start),
 			}
 			if err := runShard(ctx, idx, worker, req, collector, sink); err != nil {
-				failOnce(err)
+				failOnce(&WorkerError{idx, err})
 			}
 		}(i, c.workers[i], a)
 	}
@@ -151,23 +151,22 @@ func (c *Coordinator) DistributeInto(ctx context.Context, spec ShardSpec, totalU
 	return collector.Snapshot(), nil
 }
 
-// DistributeSummary fans the run's users across workers like Distribute, but
-// asks each worker to aggregate its shard and return a single ShardSummary
-// rather than streaming every request. It merges the per-worker summaries into
-// one and returns it, so the caller recovers run-wide stats (and finding
-// tallies) at a fixed network and memory cost no matter how many requests the
-// run makes — the path that scales to millions. Like Distribute it blocks until
-// every shard completes and returns the first worker error, if any.
-func (c *Coordinator) DistributeSummary(ctx context.Context, spec ShardSpec, totalUsers int) (*obs.Summary, error) {
+// DistributeSummary fans the run's users across workers like Distribute, but asks each
+// worker to add up its shard instead of streaming every request, and merges what they
+// counted into the given collector. That costs the same however many requests the run
+// makes, which is what lets it scale to millions. Like Distribute it blocks until every
+// shard is complete and returns the first worker error, if any.
+func (c *Coordinator) DistributeSummary(ctx context.Context, spec ShardSpec, totalUsers int, into *obs.Collector) error {
 	if err := spec.Validate(); err != nil {
-		return nil, err
+		return err
 	}
 	if totalUsers <= 0 {
-		return nil, fmt.Errorf("cluster: distribute summary: totalUsers must be > 0")
+		return fmt.Errorf("cluster: distribute summary: totalUsers must be > 0")
 	}
-	specJSON, err := encodeSpec(spec)
+	assignments := splitUsers(totalUsers, len(c.workers))
+	specs, err := encodeShares(spec, len(assignments))
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	// Cancel sibling shards on the first failure so a doomed run stops loading the
@@ -175,78 +174,76 @@ func (c *Coordinator) DistributeSummary(ctx context.Context, spec ShardSpec, tot
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	assignments := splitUsers(totalUsers, len(c.workers))
 	var (
-		mu        sync.Mutex
-		summaries []*obs.Summary
-		firstErr  error
-		wg        sync.WaitGroup
+		once     sync.Once
+		firstErr error
+		wg       sync.WaitGroup
 	)
 	for i, a := range assignments {
 		wg.Add(1)
-		go func(worker clusterpb.ClusterServiceClient, a shardAssignment) {
+		go func(idx int, worker clusterpb.ClusterServiceClient, a shardAssignment) {
 			defer wg.Done()
-			req := &clusterpb.RunShardRequest{
-				SpecJson:   specJSON,
+			counted, err := worker.RunShardSummary(ctx, &clusterpb.RunShardRequest{
+				SpecJson:   specs[idx],
 				UserOffset: int32(a.Offset),
 				UserCount:  int32(a.Count),
 				Seed:       spec.Seed,
 				MaxSteps:   int32(spec.MaxSteps),
 				StartNode:  string(spec.Start),
-			}
-			ps, err := worker.RunShardSummary(ctx, req)
+			})
 			if err == nil {
-				var sum *obs.Summary
-				sum, err = fromShardSummary(ps)
-				if err == nil {
-					mu.Lock()
-					summaries = append(summaries, sum)
-					mu.Unlock()
-					return
-				}
+				err = into.Merge(fromShardSummary(counted))
 			}
-			mu.Lock()
-			if firstErr == nil {
-				firstErr = fmt.Errorf("cluster: run shard summary: %w", err)
+			if err != nil {
+				once.Do(func() { firstErr = &WorkerError{idx, err} })
+				cancel()
 			}
-			mu.Unlock()
-			// Stop the other shards; the first error is already recorded.
-			cancel()
-		}(c.workers[i], a)
+		}(i, c.workers[i], a)
 	}
 	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
-	}
-
-	// Merge sequentially after the barrier: simple and obviously correct, and the
-	// per-shard summaries are already bounded in size.
-	merged := obs.NewSummary()
-	for _, s := range summaries {
-		merged.Merge(s)
-	}
-	return merged, nil
+	return firstErr
 }
 
-// fromShardSummary rebuilds a mergeable obs.Summary from a worker's wire summary.
-func fromShardSummary(ps *clusterpb.ShardSummary) (*obs.Summary, error) {
+// WorkerError says which worker brought a run down.
+type WorkerError struct {
+	Index int // its place among those the Coordinator was given
+	Err   error
+}
+
+func (e *WorkerError) Error() string { return fmt.Sprintf("cluster: worker %d: %v", e.Index+1, e.Err) }
+func (e *WorkerError) Unwrap() error { return e.Err }
+
+// encodeShares writes down what each of n workers has to do. They differ in the limits:
+// those of the spec are for the run as a whole, and each worker keeps to its part of them.
+func encodeShares(spec ShardSpec, n int) ([]string, error) {
+	whole := spec.RateCap
+	part := func(limit, i int) int {
+		if limit <= 0 {
+			return limit
+		}
+		return max(1, (limit+n-1-i)/n) // the first ones take what is left over
+	}
+	out := make([]string, n)
+	for i := range out {
+		spec.RateCap = domain.RateCap{MaxRPS: part(whole.MaxRPS, i), MaxConcurrency: part(whole.MaxConcurrency, i)}
+		var err error
+		if out[i], err = encodeSpec(spec); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func fromShardSummary(ps *clusterpb.ShardSummary) obs.Totals {
 	status := make(map[int]int, len(ps.GetStatusCounts()))
 	for code, n := range ps.GetStatusCounts() {
 		status[int(code)] = int(n)
 	}
-	findings := make(map[domain.FindingCategory]int, len(ps.GetFindingCounts()))
-	for cat, n := range ps.GetFindingCounts() {
-		findings[domain.FindingCategory(cat)] = int(n)
+	return obs.Totals{
+		Total: int(ps.GetTotal()), Errors: int(ps.GetErrors()), Timeouts: int(ps.GetTimeouts()), NotSent: int(ps.GetNotSent()),
+		StatusCounts: status,
+		Buckets:      ps.GetHistBuckets(), Max: ps.GetHistMax(),
 	}
-	return obs.LoadSummary(obs.SummaryData{
-		Total:         int(ps.GetTotal()),
-		Errors:        int(ps.GetErrors()),
-		Timeouts:      int(ps.GetTimeouts()),
-		StatusCounts:  status,
-		FindingCounts: findings,
-		HistBuckets:   ps.GetHistBuckets(),
-		HistMax:       ps.GetHistMax(),
-	})
 }
 
 // ShardStep is one request outcome reported by a worker, surfaced to the caller
@@ -258,6 +255,7 @@ type ShardStep struct {
 	StatusCode  int
 	LatencyMs   float64
 	ErrorClass  string
+	More        int // see load.Response.More
 }
 
 // runShard drives one worker's RunShard stream to completion, folding every
@@ -275,7 +273,7 @@ func runShard(
 ) error {
 	stream, err := worker.RunShard(ctx, req)
 	if err != nil {
-		return fmt.Errorf("cluster: open shard stream: %w", err)
+		return err
 	}
 	for {
 		res, err := stream.Recv()
@@ -283,7 +281,7 @@ func runShard(
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("cluster: receive shard result: %w", err)
+			return err
 		}
 		collector.Record(int(res.GetStatusCode()), res.GetLatencyMs(), res.GetErrorClass())
 		sink(ShardStep{
@@ -293,6 +291,7 @@ func runShard(
 			StatusCode:  int(res.GetStatusCode()),
 			LatencyMs:   res.GetLatencyMs(),
 			ErrorClass:  res.GetErrorClass(),
+			More:        int(res.GetMore()),
 		})
 	}
 }

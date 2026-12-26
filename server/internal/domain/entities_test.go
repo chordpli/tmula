@@ -383,22 +383,6 @@ func indexOf(haystack, needle string) int {
 	return -1
 }
 
-func TestReportShareExpired(t *testing.T) {
-	now := time.Unix(1000, 0)
-	past := now.Add(-time.Hour)
-	future := now.Add(time.Hour)
-
-	if (ReportShare{}).Expired(now) {
-		t.Error("share with no expiry must not be expired")
-	}
-	if !(ReportShare{ExpiresAt: &past}).Expired(now) {
-		t.Error("share past expiry must be expired")
-	}
-	if (ReportShare{ExpiresAt: &future}).Expired(now) {
-		t.Error("share before expiry must not be expired")
-	}
-}
-
 // TestCredentialWireDecode pins the INBOUND wire contract: a JSON credential
 // entry posted by the console ({"subject","token"}) must land its token in
 // Secret — encoding/json's json:"-" would otherwise silently DROP it, running
@@ -438,22 +422,41 @@ func TestCredentialPoolWireDecode(t *testing.T) {
 	}
 }
 
-// TestAuthAdvisoryMessage pins the human-readable advisory copy the CLI prints: each
-// known code renders an actionable sentence naming its detail, and an unknown code
-// degrades to the bare code+detail rather than an empty string.
+// An advisory says in both languages who or what is meant and which setting to use
+// instead. An unknown code is at least visible.
 func TestAuthAdvisoryMessage(t *testing.T) {
-	mint := AuthAdvisory{Code: AdvisoryMintManagedIDP, Detail: "login.auth0.com"}
-	if msg := mint.Message(); !strings.Contains(msg, "login.auth0.com") || !strings.Contains(strings.ToLower(msg), "mint") || !strings.Contains(strings.ToLower(msg), "login") {
-		t.Errorf("mint-managed-idp message should name the host and point at the login strategy, got %q", msg)
+	for _, c := range []struct {
+		advisory AuthAdvisory
+		wants    []string
+	}{
+		{AuthAdvisory{Code: AdvisoryMintManagedIDP, Detail: "login.auth0.com"}, []string{"login.auth0.com", "auth.login"}},
+		{AuthAdvisory{Code: AdvisoryOpenIDConnectDiscovery, Detail: "https://id.test/.well-known/openid-configuration"},
+			[]string{"https://id.test/.well-known/openid-configuration", "token_endpoint", "auth.login"}},
+		{AuthAdvisory{Code: "some-new-code", Detail: "x"}, []string{"some-new-code x"}},
+	} {
+		msg := c.advisory.Message()
+		for _, lang := range []string{English, Korean} {
+			for _, want := range c.wants {
+				if !strings.Contains(msg[lang], want) {
+					t.Errorf("%s in %s: %q does not mention %q", c.advisory.Code, lang, msg[lang], want)
+				}
+			}
+		}
 	}
+}
 
-	oidc := AuthAdvisory{Code: AdvisoryOpenIDConnectDiscovery, Detail: "https://idp.example.com/.well-known/openid-configuration"}
-	if msg := oidc.Message(); !strings.Contains(msg, "openid-configuration") || !strings.Contains(strings.ToLower(msg), "token endpoint") {
-		t.Errorf("openidconnect-discovery message should name the discovery URL and the token endpoint, got %q", msg)
-	}
-
-	unknown := AuthAdvisory{Code: "some-new-code", Detail: "x"}
-	if msg := unknown.Message(); msg == "" || !strings.Contains(msg, "some-new-code") {
-		t.Errorf("an unknown advisory should still render its code, got %q", msg)
+func TestNameOfARequest(t *testing.T) {
+	for path, want := range map[string]string{
+		"/items":                                "GET /items",
+		"/items?token={{.token}}":               "GET /items",
+		"/items/{{.itemId}}":                    "GET /items/{itemId}",
+		"/a/{{ .x }}/b/{{uuid}}/{{- .y -}}.pdf": "GET /a/{x}/b/{uuid}/{y}.pdf",
+		"/items/{id}":                           "GET /items/{id}",
+		"/users/kim@corp.example/orders":        "GET /users/{email}/orders",
+		"/reset/Zx81-reset-5c9e4f2a7b1d":        "GET /reset/{token}",
+	} {
+		if got := (APITemplate{Method: "GET", Path: path}).Name(); got != want {
+			t.Errorf("%s is called %q, want %q", path, got, want)
+		}
 	}
 }
