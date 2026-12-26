@@ -1,20 +1,12 @@
-// Package bench is a capacity-measurement harness. It drives the load engine at
-// a target concurrency against a system under test and measures the ACHIEVED
-// throughput plus how closely that throughput tracks the issued-request
-// expectation, so capacity goals (e.g. "local ~2,000 concurrent") can be
-// validated empirically rather than assumed.
-//
-// It is a thin orchestration layer over the existing engine: it reuses
-// load.NewRunner + load.RESTAdapter to generate traffic and obs.Collector to
-// aggregate latency and error rate. The harness owns only the timing of the run
-// and the derived capacity metrics (achieved RPS, tracking error).
+// Package bench measures how much load this machine can send: it lets a number of
+// virtual users walk a scenario at the same time, with the very code of a real run, and
+// tells how many requests per second that made.
 package bench
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os"
+	"sync"
 	"time"
 
 	"github.com/chordpli/tmula/server/internal/domain"
@@ -40,9 +32,11 @@ type Options struct {
 	MaxSteps int
 	// Timeout is the per-request transport timeout handed to the REST adapter.
 	Timeout time.Duration
-	// Seed makes graph traversal reproducible; the i-th user walks with Seed+i.
-	// Two runs with identical Options and a deterministic SUT issue the same
-	// number of requests.
+	// For is how long the users go on: whoever is through starts again. 0 is one visit
+	// each, which on a fast machine is over before it says anything.
+	For time.Duration
+	// Seed picks the visits. Two runs with the same Options make the same ones, as far as
+	// they get in the time.
 	Seed int64
 }
 
@@ -59,11 +53,6 @@ type Result struct {
 	// ErrorRate is the fraction of requests that failed (0..1), from the
 	// collector: status >= 400 or a transport error.
 	ErrorRate float64 `json:"errorRate"`
-	// TrackingErrorPct is how far the issued request count drifted from the
-	// expected count (Users * requests-per-user), as a percentage. Zero means
-	// every user issued exactly the expected number of requests; see
-	// TrackingErrorPct for the precise definition.
-	TrackingErrorPct float64 `json:"trackingErrorPct"`
 	// P50, P95, P99 are client-side latency percentiles in milliseconds, taken
 	// from obs.Collector over every request in the run.
 	P50 float64 `json:"p50"`
@@ -71,14 +60,9 @@ type Result struct {
 	P99 float64 `json:"p99"`
 }
 
-// Run drives the engine at Options.Users concurrency, times the run, feeds every
-// step result into an obs.Collector, and returns the derived capacity metrics.
-//
-// Per-request failures are recorded (they shape ErrorRate and the latency
-// percentiles) rather than aborting the run; only a setup failure (e.g. a node
-// referencing an unknown template) returns a non-nil error. The run honors ctx:
-// cancelling it stops every user's journey promptly, and the partial result is
-// still measured.
+// Run lets Options.Users walk at the same time and measures what comes of it. Requests
+// that fail are counted; only a scenario that cannot be walked is an error. Cancelling
+// ctx ends it early, with the numbers up to then.
 func Run(ctx context.Context, opts Options) (Result, error) {
 	if opts.Users <= 0 {
 		return Result{}, fmt.Errorf("bench: Users must be > 0, got %d", opts.Users)
@@ -87,24 +71,31 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		return Result{}, fmt.Errorf("bench: Timeout must be > 0, got %v", opts.Timeout)
 	}
 
-	users := make([]load.VirtualUser, opts.Users)
-	for i := range users {
-		users[i] = load.VirtualUser{ID: fmt.Sprintf("vu-%d", i)}
-	}
-
-	adapter := load.NewRESTAdapter(opts.Timeout)
-	runner := load.NewRunner(adapter, opts.BaseURL, opts.Templates)
-
-	start := time.Now()
-	results, err := runner.Run(ctx, opts.Graph, opts.Start, opts.MaxSteps, users, opts.Seed)
-	elapsed := time.Since(start)
-	if err != nil {
-		return Result{}, fmt.Errorf("bench: run: %w", err)
-	}
-
 	collector := obs.NewCollector()
-	for _, sr := range results {
-		collector.Record(sr.Resp.StatusCode, sr.Resp.LatencyMs, errorClass(sr))
+	runner := load.NewRunner(load.NewRESTAdapter(opts.Timeout), opts.BaseURL, opts.Templates,
+		load.WithResultSink(func(r load.StepResult) { collector.Record(r.Resp.StatusCode, r.Resp.LatencyMs, r.Class()) }))
+
+	var users sync.WaitGroup
+	failed := make(chan error, opts.Users)
+	start := time.Now()
+	for i := range opts.Users {
+		users.Go(func() {
+			user := []load.VirtualUser{{ID: fmt.Sprintf("vu-%d", i)}}
+			for visit := 0; visit == 0 || (time.Since(start) < opts.For && ctx.Err() == nil); visit++ {
+				seed := opts.Seed + int64(visit*opts.Users+i)
+				if _, err := runner.Run(ctx, opts.Graph, opts.Start, opts.MaxSteps, user, seed); err != nil {
+					failed <- err
+					return
+				}
+			}
+		})
+	}
+	users.Wait()
+	elapsed := time.Since(start)
+	select {
+	case err := <-failed:
+		return Result{}, fmt.Errorf("bench: %w", err)
+	default:
 	}
 	stats := collector.Snapshot()
 
@@ -121,72 +112,5 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if seconds := elapsed.Seconds(); seconds > 0 {
 		res.AchievedRPS = float64(stats.Total) / seconds
 	}
-	res.TrackingErrorPct = TrackingErrorPct(stats.Total, expectedRequests(opts, results))
-
 	return res, nil
-}
-
-// errorClass maps a step result to the error class obs.Collector expects: empty
-// for success, obs.TimeoutClass when the transport deadline elapsed, and a
-// generic "transport" class for any other send failure. The collector counts
-// any non-empty class as an error, so the exact string only distinguishes
-// timeouts from other failures.
-func errorClass(sr load.StepResult) string {
-	if sr.Err == nil {
-		return ""
-	}
-	if errors.Is(sr.Err, context.DeadlineExceeded) || errors.Is(sr.Err, os.ErrDeadlineExceeded) {
-		return obs.TimeoutClass
-	}
-	return "transport"
-}
-
-// expectedRequests derives how many requests the run was expected to issue: the
-// number of distinct users observed times the per-user request count. Deriving
-// the per-user count from the realized path (rather than assuming graph size)
-// keeps the expectation honest for graphs whose traversal length varies, while
-// still flagging users who issued an off-by-N number of requests.
-func expectedRequests(opts Options, results []load.StepResult) int {
-	perUser := make(map[string]int, opts.Users)
-	for _, sr := range results {
-		perUser[sr.UserID]++
-	}
-	if len(perUser) == 0 {
-		return 0
-	}
-	// Use the modal per-user request count as the expectation: the count the
-	// most users agreed on. Drift from it is what TrackingErrorPct reports.
-	mode, modeFreq := 0, 0
-	freq := make(map[int]int, len(perUser))
-	for _, n := range perUser {
-		freq[n]++
-		if freq[n] > modeFreq || (freq[n] == modeFreq && n > mode) {
-			mode, modeFreq = n, freq[n]
-		}
-	}
-	return mode * len(perUser)
-}
-
-// TrackingErrorPct reports how closely the achieved request count tracked the
-// expected count, as a percentage: |achieved - expected| / expected * 100.
-//
-// It answers "did the engine issue the load we asked it to?" — the capacity
-// analogue of a control system's tracking error. 0 means the engine issued
-// exactly the expected number of requests (perfect tracking); a larger value
-// means requests were dropped or duplicated relative to expectation. When
-// expected is 0 the metric is defined as 0 if achieved is also 0 (nothing was
-// expected and nothing happened) and 100 otherwise (unexpected requests with no
-// baseline to track against), avoiding a divide-by-zero.
-func TrackingErrorPct(achieved, expected int) float64 {
-	if expected == 0 {
-		if achieved == 0 {
-			return 0
-		}
-		return 100
-	}
-	diff := achieved - expected
-	if diff < 0 {
-		diff = -diff
-	}
-	return float64(diff) / float64(expected) * 100
 }

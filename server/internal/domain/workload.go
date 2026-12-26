@@ -42,8 +42,7 @@ func (s RateShape) Valid() bool {
 }
 
 // ArrivalProfile describes user arrivals per second over time for an open
-// workload. It is data; the workload scheduler turns it into a rate(t) function
-// (the same split as LoadProfile -> load.NewStrategy).
+// workload. It is data; workload.NewRateFunc turns it into a rate over time.
 type ArrivalProfile struct {
 	Shape       RateShape `json:"shape"`
 	StartRate   float64   `json:"startRate"` // arrivals/sec at t=0 (ramp/spike base)

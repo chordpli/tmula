@@ -1,73 +1,73 @@
 name: tmula run
 description: >-
-  Run a tmula traffic scenario against your service and gate CI on what broke:
-  journey regressions, contract violations, availability dips. Optionally diff
-  against a baseline run so only new findings fail the job. The run summary
-  lands on the workflow page, and optionally as a PR comment.
+  Sends more and more visitors through the journey your users take, says which step
+  breaks first and whether the load or a bug is to blame, and fails the job if it should.
 branding:
   icon: activity
   color: orange
 
 inputs:
   scenario:
-    description: Path to the scenario file (YAML/JSON). Omit only if extra-args supplies a single-endpoint probe.
+    description: >-
+      The file to take the journey from: a scenario, an access log, an OpenAPI document or
+      a HAR recording. Leave it out only to test a single page with extra-args.
     required: false
     default: ''
   target:
-    description: Target base URL; overrides the scenario file's target.
+    description: The address of the server to test. Not needed if the scenario names one.
+    required: false
+    default: ''
+  peak:
+    description: >-
+      Climb to this many requests per second. By default ten times the busiest minute of
+      the log, at least 50 and at most 1000, or what the scenario says.
     required: false
     default: ''
   users:
-    description: Closed-model virtual user count.
+    description: Instead of a climb, send this many visitors at once.
     required: false
     default: ''
   open:
-    description: Open model arrivals per second.
+    description: Instead of a climb, let this many new visitors arrive every second. Needs for.
     required: false
     default: ''
   for:
-    description: Open model duration in seconds.
+    description: How long the climb, or the visitors of open, should take, in seconds or like 2m.
     required: false
     default: ''
   fail-on:
-    description: "Gate: 'findings' fails on any finding, 'warning'/'critical' on that severity and above, 'none' never fails."
+    description: >-
+      What fails the job. 'findings': any step that breaks or keeps failing. 'new': only what
+      is new, or clearly worse than in baseline-file. 'none': nothing that is found; a run
+      that could not test anything still does. By default 'new' if there is a baseline-file,
+      and 'findings' if not.
     required: false
-    default: findings
+    default: ''
   baseline-file:
     description: >-
-      Path to a baseline report JSON (a previous `tmula run --json` output,
-      e.g. an artifact saved by the main-branch run). Turns on the regression
-      gate: the run fails only on findings new vs the baseline (exit 3), so
-      known problems do not block every PR. Combine with `fail-on: none` to
-      gate purely on regressions.
+      The report of an earlier run (tmula run ... --json) to compare with, for example an
+      artifact of the main branch.
     required: false
     default: ''
   known-issues:
-    description: >-
-      Path to a known-issues YAML; matching new findings are suppressed in the
-      baseline gate until their expires date. Only valid with baseline-file.
+    description: A YAML file of known problems that are let through until a given day.
     required: false
     default: ''
-  version:
-    description: tmula release tag to install (default latest). Pin this for reproducible runs.
-    required: false
-    default: ''
-  comment:
-    description: Post the run summary as a PR comment (needs the workflow's pull-requests write permission).
-    required: false
-    default: 'false'
   pr-comment:
     description: >-
-      Post the baseline gate verdict (the new / resolved / persisting /
-      suppressed table) as a PR comment, editing the same comment in place on
-      re-runs instead of stacking new ones like `comment` does. Without a
-      baseline it posts the full run summary. Needs the workflow's
-      pull-requests write permission; fork PRs get a read-only token, so the
-      comment is skipped with a warning there.
+      'true' puts the result into a comment on the pull request, and keeps that comment up to
+      date on later runs. Needs the permission pull-requests: write. Pull requests from
+      forks don't get it, so they get no comment.
     required: false
     default: 'false'
+  version:
+    description: The release of tmula to install, like v0.1.0. By default the latest.
+    required: false
+    default: ''
   extra-args:
-    description: Extra raw arguments appended to `tmula run`.
+    description: >-
+      Anything else for tmula run, as you would type it, with quotes around what belongs
+      together: --skip "POST /checkout"
     required: false
     default: ''
 
@@ -79,18 +79,19 @@ runs:
       env:
         TMULA_VERSION: ${{ inputs.version }}
       run: |
-        # Run the installer bundled with this action instead of piping it from
-        # the mutable main branch: GitHub checks the action repo out at the ref
-        # the workflow pinned in `uses:`, so the script is pinned along with it.
-        # The binary itself is selected by the `version` input (TMULA_VERSION).
+        # The installer of this very version of the action, not the one of the main
+        # branch: pinning the action pins the script too.
         sh "$GITHUB_ACTION_PATH/install.sh"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-    - name: Run scenario
+    - name: Run the journey
       shell: bash
       env:
+        # Inputs reach the script as variables, never as text inside of it: that would
+        # let whoever writes them run commands.
         SCENARIO: ${{ inputs.scenario }}
         TARGET: ${{ inputs.target }}
+        PEAK: ${{ inputs.peak }}
         USERS: ${{ inputs.users }}
         OPEN: ${{ inputs.open }}
         FOR: ${{ inputs.for }}
@@ -102,113 +103,84 @@ runs:
         args=()
         [ -n "$SCENARIO" ] && args+=("$SCENARIO")
         [ -n "$TARGET" ]   && args+=(--target "$TARGET")
+        [ -n "$PEAK" ]     && args+=(--peak "$PEAK")
         [ -n "$USERS" ]    && args+=(--users "$USERS")
         [ -n "$OPEN" ]     && args+=(--open "$OPEN")
         [ -n "$FOR" ]      && args+=(--for "$FOR")
+        if [ -z "$FAIL_ON" ]; then
+          # Whoever compares with an earlier run knows of the problems it had.
+          FAIL_ON=findings
+          [ -n "$BASELINE_FILE" ] && FAIL_ON=new
+        fi
         case "$FAIL_ON" in
-          findings)         args+=(--fail-on-findings) ;;
-          warning|critical) args+=(--fail-on-severity "$FAIL_ON") ;;
-          none|'') ;;
-          *) echo "fail-on must be findings|warning|critical|none, got '$FAIL_ON'" >&2; exit 1 ;;
+          findings) args+=(--fail-on-findings) ;;
+          new)
+            if [ -z "$BASELINE_FILE" ]; then
+              echo "fail-on: new needs baseline-file, the earlier report to compare with" >&2; exit 1
+            fi ;;
+          none)
+            # tmula takes known issues only together with something that they get past.
+            [ -n "$KNOWN_ISSUES" ] && [ -z "$BASELINE_FILE" ] && args+=(--fail-on-findings) ;;
+          *) echo "fail-on is findings, new or none, not '$FAIL_ON'" >&2; exit 1 ;;
         esac
-        # The CLI validates these eagerly (bad path or malformed YAML fails in
-        # seconds, before the run), so they are passed through unchecked here.
         [ -n "$BASELINE_FILE" ] && args+=(--baseline-file "$BASELINE_FILE")
         [ -n "$KNOWN_ISSUES" ]  && args+=(--known-issues "$KNOWN_ISSUES")
         if [ -n "$EXTRA" ]; then
-          # Word-split the raw args without glob-expanding a * or ? in them.
-          set -f
-          # shellcheck disable=SC2206  # intentional word-splitting of raw args
-          args+=($EXTRA)
-          set +f
+          # xargs finds the words the way a shell does, but runs nothing that is in them.
+          words="$RUNNER_TEMP/tmula-words"
+          if ! printf '%s\n' "$EXTRA" | xargs -r printf '%s\0' > "$words"; then
+            echo "extra-args can't be split into words. Is a quote left open?" >&2; exit 1
+          fi
+          while IFS= read -r -d '' word; do args+=("$word"); done < "$words"
         fi
-        if [ ${#args[@]} -eq 0 ]; then
-          echo "provide a scenario, or a probe via extra-args" >&2; exit 1
+        if [ -z "$SCENARIO$EXTRA" ]; then
+          echo "set scenario to the file with the journey" >&2; exit 1
         fi
-
         summary="$RUNNER_TEMP/tmula-summary.md"
-        # Share the path with the comment step (separate shells).
-        echo "TMULA_SUMMARY=$summary" >> "$GITHUB_ENV"
-        # The gate exits 2 on findings; keep going so the summary still lands,
-        # then re-raise the code at the end.
-        set +e
-        tmula run "${args[@]}" --summary "$summary"
-        code=$?
-        set -e
-        if [ -f "$summary" ]; then
-          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
-        fi
+        rm -f "$summary"
+        echo "TMULA_SUMMARY=$summary" >> "$GITHUB_ENV" # for the comment below
+        # Nobody is there to say yes when tmula asks whether it may send load to another
+        # machine. Whoever wrote the address into the workflow has said so.
+        code=0
+        tmula run "${args[@]}" --yes --summary "$summary" || code=$?
+        [ -f "$summary" ] && cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+        case "$FAIL_ON $code" in
+          "none 2"|"none 3") # there is a problem, or a new one
+            echo "fail-on is none, so this doesn't fail the job."
+            code=0 ;;
+        esac
         exit "$code"
 
-    - name: Comment on the PR
-      if: ${{ always() && inputs.comment == 'true' && github.event_name == 'pull_request' }}
-      shell: bash
-      env:
-        # Context values cross into the script as env vars, never as ${{ }}
-        # template expansion inside run: (the classic script-injection vector).
-        GH_TOKEN: ${{ github.token }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
-        REPO: ${{ github.repository }}
-      run: |
-        if [ -n "${TMULA_SUMMARY:-}" ] && [ -f "$TMULA_SUMMARY" ]; then
-          gh pr comment "$PR_NUMBER" -R "$REPO" --body-file "$TMULA_SUMMARY"
-        fi
-
-    - name: Upsert the baseline gate PR comment
-      # always(): the baseline gate's new findings make "Run scenario" exit 3,
-      # and that is exactly when this comment matters — it must run after the
-      # failure, before the job reports it. The composite action still fails
-      # with the run step's code; this step never overrides it (see below).
+    - name: Comment on the pull request
+      # A job that fails is the one that needs the comment most.
       if: ${{ always() && inputs.pr-comment == 'true' && github.event_name == 'pull_request' }}
       shell: bash
       env:
-        # Context values cross into the script as env vars, never as ${{ }}
-        # template expansion inside run: (the classic script-injection vector).
         GH_TOKEN: ${{ github.token }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         REPO: ${{ github.repository }}
       run: |
-        if [ -z "${TMULA_SUMMARY:-}" ] || [ ! -f "$TMULA_SUMMARY" ]; then
-          echo "no run summary produced; skipping the gate comment" >&2
+        if [ ! -f "${TMULA_SUMMARY:-}" ]; then
+          echo "there is no result, so there is no comment" >&2
           exit 0
         fi
-        # One comment per job, found again on re-runs by this marker line.
-        # GITHUB_JOB is restricted to [A-Za-z0-9_-], so it is safe to embed.
-        export MARKER="<!-- tmula-gate-comment:${GITHUB_JOB} -->"
-        body="$RUNNER_TEMP/tmula-pr-comment.md"
+        # One comment for each job, found again by its first line.
+        export MARKER="<!-- tmula:${GITHUB_JOB} -->"
+        body="$RUNNER_TEMP/tmula-comment.md"
         {
           echo "$MARKER"
-          # The gate table is the verdict a reviewer acts on; the CLI appends
-          # it at the end of the summary, so take everything from its heading.
-          # Without a baseline (or an older tmula) the section does not exist —
-          # post the whole run summary instead.
-          if grep -q '^### Baseline gate ' "$TMULA_SUMMARY"; then
-            sed -n '/^### Baseline gate /,$p' "$TMULA_SUMMARY"
-          else
-            cat "$TMULA_SUMMARY"
-          fi
+          cat "$TMULA_SUMMARY"
           echo
-          echo "_From workflow run [${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${REPO}/actions/runs/${GITHUB_RUN_ID})._"
+          echo "[The run in detail](${GITHUB_SERVER_URL}/${REPO}/actions/runs/${GITHUB_RUN_ID})"
         } > "$body"
-        # Upsert: PATCH the marker-matched comment if one exists, POST a new
-        # one otherwise. env.MARKER inside the jq program avoids splicing the
-        # marker into the filter; sed -n 1p (not head) drains the pipe so a
-        # multi-page listing cannot SIGPIPE under pipefail (--paginate runs
-        # the filter once per page, so only the first id line counts).
-        comment_id="$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
-          --jq '[.[] | select(.body | startswith(env.MARKER)) | .id] | first // empty' \
-          | sed -n 1p || true)"
-        # A comment-plumbing failure (typically a fork PR's read-only token)
-        # must not repaint the job: its red/green has to keep mapping to the
-        # run step's exit code, so warn and stay green.
-        ok=1
-        if [ -n "$comment_id" ]; then
-          gh api --silent --method PATCH \
-            "repos/$REPO/issues/comments/$comment_id" -F body=@"$body" || ok=0
+        # sed reads to the end, unlike head: with many pages of comments gh would be cut off.
+        id="$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
+          --jq '[.[] | select(.body | startswith(env.MARKER)) | .id] | first // empty' | sed -n 1p || true)"
+        if [ -n "$id" ]; then
+          send=(--method PATCH "repos/$REPO/issues/comments/$id")
         else
-          gh api --silent --method POST \
-            "repos/$REPO/issues/$PR_NUMBER/comments" -F body=@"$body" || ok=0
+          send=(--method POST "repos/$REPO/issues/$PR_NUMBER/comments")
         fi
-        if [ "$ok" -eq 0 ]; then
-          echo "warning: could not post the gate comment (fork PRs get a read-only token; otherwise grant the workflow pull-requests: write)" >&2
-        fi
+        # Whether the job is red says how the run went, not whether the comment got there.
+        gh api --silent "${send[@]}" -F body=@"$body" ||
+          echo "::warning::tmula could not comment on the pull request. It needs the permission pull-requests: write, which pull requests from forks don't get."

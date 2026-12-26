@@ -1,0 +1,2 @@
+# Written by "make web". CI checks that it fits its sources, so nobody has to read it.
+server/internal/web/static/** linguist-generated=true

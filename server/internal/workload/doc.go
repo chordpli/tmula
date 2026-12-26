@@ -8,10 +8,10 @@
 // is how real traffic behaves and how it scales.
 //
 // The rate(t) function (rate.go) turns a domain.ArrivalProfile into an
-// arrivals/sec value over time, the open-model analogue of load.NewStrategy. The
+// arrivals/sec value over time. The
 // Scheduler (scheduler.go) launches sessions as a Poisson process whose
 // instantaneous intensity tracks rate(t), applies a back-pressure cap, and feeds
-// every step into the same obs.Collector + obs.Aggregator the closed path uses,
-// so findings are identical regardless of model. It reuses load.Runner.RunSession
-// for the per-arrival journey rather than duplicating the walk/render/send logic.
+// every step into the same obs.Collector + obs.Aggregator the closed path uses, so a
+// run is judged the same way in both models. It reuses load.Runner.RunSession for the
+// per-arrival journey rather than duplicating the walk/render/send logic.
 package workload

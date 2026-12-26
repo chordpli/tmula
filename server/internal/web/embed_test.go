@@ -1,50 +1,69 @@
 package web
 
 import (
-	"io/fs"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
 	"testing"
-	"testing/fstest"
 )
 
-func TestEmbeddedIndex(t *testing.T) {
-	data, err := staticFS.ReadFile("static/index.html")
+func TestHandlerServesTheConsole(t *testing.T) {
+	srv := httptest.NewServer(Handler())
+	defer srv.Close()
+	get := func(path string) string {
+		t.Helper()
+		resp, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Cache-Control") != "no-cache" {
+			t.Errorf("GET %s: %d, Cache-Control %q", path, resp.StatusCode, resp.Header.Get("Cache-Control"))
+		}
+		return string(body)
+	}
+	// Whatever the page asks for has to be there, also after a build that names its
+	// files differently.
+	assets := regexp.MustCompile(`(?:src|href)="(/[^"]+)"`).FindAllStringSubmatch(get("/"), -1)
+	if len(assets) < 2 {
+		t.Fatalf("the page loads %v, want a script and a style sheet", assets)
+	}
+	for _, a := range assets {
+		get(a[1])
+	}
+}
+
+func TestSavedPageStandsAlone(t *testing.T) {
+	report := map[string]string{"answer": `</script><script>alert(1)</script><!-- & "quoted"`}
+	page, err := SavedPage(report)
 	if err != nil {
-		t.Fatalf("read embedded index.html: %v", err)
+		t.Fatal(err)
 	}
-	if len(data) == 0 {
-		t.Fatal("embedded index.html is empty")
+	text := string(page)
+	if strings.Contains(text, "/assets/") {
+		t.Error("the page still loads files")
+	}
+	// Were there more, a piece of the result or of the script would be taken for a tag.
+	if n := strings.Count(text, "</script"); n != 2 {
+		t.Errorf("%d scripts end, want 2", n)
+	}
+	if strings.Contains(text, "<!--") {
+		t.Error("a comment begins inside of a script")
+	}
+	_, rest, _ := strings.Cut(text, `id="tmula-report">`)
+	data, _, _ := strings.Cut(rest, "</script>")
+	var got map[string]string
+	if err := json.Unmarshal([]byte(data), &got); err != nil || got["answer"] != report["answer"] {
+		t.Errorf("the result reads %v (%v), want %v", got, err, report)
 	}
 }
 
-func TestHandlerNotNil(t *testing.T) {
-	if Handler() == nil {
-		t.Fatal("Handler() returned nil")
-	}
-}
-
-// TestHasBuiltUI: the placeholder embed (index.html only) must report no built
-// UI, while an embed carrying the bundler's assets directory must report one —
-// that is how callers (e.g. `tmula demo`) warn that the live console is
-// missing from the binary.
-func TestHasBuiltUI(t *testing.T) {
-	placeholder := fstest.MapFS{
-		"static/index.html": &fstest.MapFile{Data: []byte("<!doctype html>")},
-	}
-	if hasBuiltUI(placeholder) {
-		t.Error("placeholder-only embed must report no built UI")
-	}
-	built := fstest.MapFS{
-		"static/index.html":      &fstest.MapFile{Data: []byte("<!doctype html>")},
-		"static/assets/index.js": &fstest.MapFile{Data: []byte("app")},
-	}
-	if !hasBuiltUI(built) {
-		t.Error("an embed with bundled assets must report a built UI")
-	}
-	empty := fstest.MapFS{
-		"static/index.html": &fstest.MapFile{Data: []byte("<!doctype html>")},
-		"static/assets":     &fstest.MapFile{Mode: fs.ModeDir | 0o755},
-	}
-	if hasBuiltUI(empty) {
-		t.Error("an empty assets directory must still report no built UI")
+func TestSavedPageReportsWhatCannotBeWritten(t *testing.T) {
+	if _, err := SavedPage(func() {}); err == nil {
+		t.Error("a function is no result")
 	}
 }

@@ -5,12 +5,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/chordpli/tmula/server/internal/domain"
-	"github.com/chordpli/tmula/server/internal/load"
 	"github.com/chordpli/tmula/server/internal/runspec"
 )
 
@@ -121,8 +119,8 @@ func specOAuthLogin(sutURL string, userCount int) RunSpec {
 
 // TestOAuthRefreshGrantFiresMidRun pins test 8: an OAuth2 login run whose access
 // token 401s mid-run recovers via a REAL grant_type=refresh_token exchange (not a
-// re-login), retries once and 200s, and surfaces no error-rate finding. The token
-// endpoint must see at least one refresh_token grant.
+// re-login), retries once and 200s, and nothing counts as an error. The token endpoint
+// must see at least one refresh_token grant.
 func TestOAuthRefreshGrantFiresMidRun(t *testing.T) {
 	sut, st := newOAuthSUT(1) // each access token 401s after a single use
 	defer sut.Close()
@@ -140,84 +138,12 @@ func TestOAuthRefreshGrantFiresMidRun(t *testing.T) {
 	if rep.Run.Status != domain.RunCompleted {
 		t.Fatalf("status = %q, want completed (reason %q)", rep.Run.Status, rep.Run.KillReason)
 	}
-	for _, f := range rep.Findings {
-		if f.Category == domain.FindingThreshold && f.EvidenceRef == "error-rate" {
-			t.Errorf("refresh-grant recovery surfaced an error-rate finding: %+v", f)
-		}
+	if rep.Stats.Errors > 0 || len(rep.Findings) > 0 {
+		t.Errorf("the target is fine, but there are %d errors and it says %+v", rep.Stats.Errors, rep.Findings)
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.refreshHits == 0 {
 		t.Errorf("no grant_type=refresh_token exchange fired; password=%d refresh=%d (expected a real refresh grant on mid-run 401)", st.passwordHits, st.refreshHits)
-	}
-}
-
-// TestReproduceOAuthLoginIsRefreshFree pins invariant 7 for the derivable-refresh
-// case: even when the login flow DOES derive a refresh template (so the run path
-// wires a RefreshTokenFunc), reproducing a login finding performs ZERO
-// grant_type=refresh_token POSTs — the replay re-acquires via Acquire only and never
-// refreshes.
-func TestReproduceOAuthLoginIsRefreshFree(t *testing.T) {
-	// The protected endpoint always 500s (a reproducible contract finding) while the
-	// token endpoint always succeeds, so the run yields a contract finding under a
-	// minted access token and the replay re-acquires deterministically.
-	st := &oauthSUT{uses: map[string]int{}}
-	mux := http.NewServeMux()
-	var refreshHits int64
-	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		if r.PostFormValue("grant_type") == "refresh_token" {
-			atomic.AddInt64(&refreshHits, 1)
-		}
-		st.mu.Lock()
-		st.minted++
-		n := st.minted
-		st.mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token": "acc-" + itoa(n), "refresh_token": "ref-" + itoa(n), "expires_in": 3600, "user": "principal",
-		})
-	})
-	mux.HandleFunc("/a", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
-	sut := httptest.NewServer(mux)
-	defer sut.Close()
-
-	spec := specOAuthLogin(sut.URL, 5)
-	srv := NewServer(load.NewRESTAdapter(2 * time.Second))
-	id, err := srv.CreateExperiment(spec)
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	runID, err := srv.StartRun(id)
-	if err != nil {
-		t.Fatalf("start: %v", err)
-	}
-	waitTerminal(t, srv, runID, 5*time.Second)
-
-	rep, _ := srv.Report(runID)
-	if rep.Run.Status != domain.RunCompleted {
-		t.Fatalf("run status = %q (reason %q), want completed", rep.Run.Status, rep.Run.KillReason)
-	}
-	var contract *domain.Finding
-	for i := range rep.Findings {
-		if rep.Findings[i].Category == domain.FindingContract {
-			contract = &rep.Findings[i]
-			break
-		}
-	}
-	if contract == nil {
-		t.Fatalf("expected a contract finding from the 500ing endpoint, got %+v", rep.Findings)
-	}
-
-	atomic.StoreInt64(&refreshHits, 0)
-	res, err := srv.ReproduceFinding(t.Context(), runID, ReproduceRequest{Category: contract.Category, EvidenceRef: contract.EvidenceRef, Attempts: 2})
-	if err != nil {
-		t.Fatalf("reproduce: %v", err)
-	}
-	if res.Reproduced == 0 {
-		t.Error("the contract finding did not reproduce under the minted token")
-	}
-	if got := atomic.LoadInt64(&refreshHits); got != 0 {
-		t.Errorf("reproduce performed %d grant_type=refresh_token POSTs, want 0 (reproduce must stay refresh-free)", got)
 	}
 }

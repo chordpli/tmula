@@ -169,8 +169,7 @@ func TestRefreshRotatesRefreshToken(t *testing.T) {
 }
 
 // TestRefreshErrorSurfaces pins that a real refresh-token exchange FAILURE surfaces
-// as an error (so the runtime tags ErrorClassAuthRefresh) rather than silently
-// falling back to re-login after a real attempt.
+// as an error rather than silently falling back to re-login after a real attempt.
 func TestRefreshErrorSurfaces(t *testing.T) {
 	var tokenCalls int64
 	token := func(_ context.Context, i int) (domain.Credential, error) {

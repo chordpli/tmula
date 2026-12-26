@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,7 +22,7 @@ import (
 	"github.com/chordpli/tmula/server/internal/domain"
 )
 
-// fakeEngine emulates the slice of the control-plane API that driveRun calls
+// fakeEngine emulates the slice of the control-plane API that a run needs
 // (create experiment, start run, poll report) and always reports the run with
 // the given status and killReason. It lets the CLI's terminal-state handling be
 // tested without a real engine or SUT.
@@ -43,21 +44,64 @@ func fakeEngine(status, killReason string) *httptest.Server {
 	return httptest.NewServer(mux)
 }
 
-// captureStdoutErr runs fn with os.Stdout redirected to a pipe and returns what
-// it printed along with fn's error.
-func captureStdoutErr(t *testing.T, fn func() error) (string, error) {
+// capture runs fn with a standard stream sent to a pipe and returns what it printed
+// along with fn's error. The pipe is read while fn runs: a long report would fill it
+// otherwise, and fn would never return.
+func capture(t *testing.T, stream **os.File, fn func() error) (string, error) {
 	t.Helper()
-	old := os.Stdout
+	old := *stream
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("pipe: %v", err)
 	}
-	os.Stdout = w
+	*stream = w
+	printed := make(chan string)
+	go func() {
+		out, _ := io.ReadAll(r)
+		printed <- string(out)
+	}()
 	runErr := fn()
+	*stream = old
 	_ = w.Close()
-	os.Stdout = old
-	out, _ := io.ReadAll(r)
-	return string(out), runErr
+	return <-printed, runErr
+}
+
+// The command that writes a journey to a file has to write this one: with what was copied
+// for it, and of the same site.
+func TestTheWayToAFileKeepsWhatWasGiven(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for name, text := range map[string]string{
+		"api.yaml":  secured,
+		"base.yaml": strings.Replace(secured, "openapi: 3.0.0", "openapi: 3.0.0\nservers: [{ url: http://127.0.0.1:1 }]", 1),
+		"shop.har":  strings.Replace(twoSitesHAR, `"GET"`, `"DELETE"`, 1),
+		"curl.txt":  "curl http://127.0.0.1:1/cart -H 'cookie: sid=1' -d a=1",
+	} {
+		if err := os.WriteFile(name, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for line, want := range map[string]string{
+		"api.yaml --curl curl.txt":              "init api.yaml --target http://localhost:3000 --curl curl.txt --out scenario.yaml",
+		"base.yaml --curl curl.txt":             "init base.yaml --curl curl.txt --out scenario.yaml",
+		"shop.har --site shop.test":             "init shop.har --site shop.test --out scenario.yaml",
+		"run api.yaml --target 127.0.0.1:1":     "init api.yaml --target 127.0.0.1:1 --out scenario.yaml", // how to sign in is missing
+		"run base.yaml --target localhost:3000": "init base.yaml --target localhost:3000 --out scenario.yaml",
+	} {
+		out, err := captureStdoutErr(t, func() error { return playRun(strings.Fields(line), untilInterrupted) })
+		if err != nil {
+			out += err.Error()
+		}
+		if !strings.Contains(oneLine(out), want) {
+			t.Errorf("%s: want %q in\n%s", line, want, out)
+		}
+	}
+}
+
+// captureStdoutErr returns what fn printed on stdout along with its error.
+func captureStdoutErr(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	return capture(t, &os.Stdout, fn)
 }
 
 // captureStdout is captureStdoutErr that fails the test if fn errors.
@@ -70,18 +114,20 @@ func captureStdout(t *testing.T, fn func() error) string {
 	return out
 }
 
-// TestRunSingleEndpointInProcess drives `tmula run --target ... --get /` end to
+// TestRunSingleEndpointInProcess drives `tmula run --target ... --get /page` end to
 // end against an httptest SUT, using the in-process engine (no separate server).
 func TestRunSingleEndpointInProcess(t *testing.T) {
 	var hits int64
-	sut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		atomic.AddInt64(&hits, 1)
+	sut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/page" { // the server is asked for its front page before the run
+			atomic.AddInt64(&hits, 1)
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer sut.Close()
 
 	out := captureStdout(t, func() error {
-		return runScenario([]string{"--target", sut.URL, "--get", "/", "--users", "3", "--json"})
+		return runScenario([]string{"--target", sut.URL, "--get", "/page", "--users", "3", "--json"})
 	})
 
 	var rep cliReport
@@ -277,14 +323,55 @@ func TestRunLoginRejectedAgainstRemoteEngine(t *testing.T) {
 	if err == nil {
 		t.Fatal("a login pool against a remote --engine must be rejected")
 	}
-	if !strings.Contains(err.Error(), "credential pool is not supported against a remote") {
+	if !strings.Contains(err.Error(), "without --engine") {
 		t.Errorf("rejection = %v, want the secret-cannot-cross-the-wire message", err)
 	}
 }
 
-// TestRunFailOnFindings checks the CI gate: a SUT that always 5xxs produces
-// findings, so --fail-on-findings makes the run return errFindings; without the
-// flag the same run succeeds (findings are output, not a failure).
+// Two braces are the one text that can't simply be written down. The way around that, which
+// an error recommends, has to work wherever a step can hold a text.
+func TestBracesArriveAsTheyAre(t *testing.T) {
+	var mu sync.Mutex
+	got := map[string]string{}
+	sut := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		got[r.URL.Path] = r.Header.Get("X-T") + string(body)
+	}))
+	defer sut.Close()
+
+	_, err := captureStdoutErr(t, func() error {
+		return runScenario([]string{"--target", sut.URL, "--get", "/{{}}", "--users", "1"})
+	})
+	if err == nil {
+		t.Fatal("nothing between the braces, and no error")
+	}
+	advice := regexp.MustCompile(`write (\S+)$`).FindStringSubmatch(err.Error())
+	if advice == nil {
+		t.Fatalf("no advice in %q", err)
+	}
+	file := filepath.Join(t.TempDir(), "braces.yaml")
+	doc := strings.ReplaceAll(`flow:
+  - { id: fields, request: POST /fields, body: { t: 'HEREx}}' } }
+  - { id: text, request: POST /text, body: '{"t":"HEREx}}"}' }
+  - { id: header, request: POST /header, headers: { X-T: 'HEREx}}' } }
+users: 1
+target: `, "HERE", advice[1]) + sut.URL
+	if err := os.WriteFile(file, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := captureStdoutErr(t, func() error { return runScenario([]string{file}) }); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	delete(got, "/") // before a run, somebody looks whether the server is there
+	if want := map[string]string{"/fields": `{"t":"{{x}}"}`, "/text": `{"t":"{{x}}"}`, "/header": "{{x}}"}; !maps.Equal(got, want) {
+		t.Errorf("the server got %q, want %q", got, want)
+	}
+}
+
+// TestRunFailOnFindings: what is wrong with the server fails the command only for those
+// who ask for that.
 func TestRunFailOnFindings(t *testing.T) {
 	sut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -304,51 +391,6 @@ func TestRunFailOnFindings(t *testing.T) {
 	})
 }
 
-func TestGatingFindings(t *testing.T) {
-	fs := []cliFinding{{Severity: "warning"}, {Severity: "critical"}, {Severity: "critical"}}
-	cases := []struct {
-		failAny bool
-		minSev  string
-		want    int
-	}{
-		{false, "", 0},         // no gate requested
-		{true, "", 3},          // any finding
-		{false, "warning", 3},  // warning is the lowest level -> all
-		{false, "critical", 2}, // criticals only
-		{true, "critical", 2},  // severity refines the bool
-	}
-	for _, c := range cases {
-		if got := gatingFindings(fs, c.failAny, c.minSev); got != c.want {
-			t.Errorf("gatingFindings(failAny=%v, minSev=%q) = %d, want %d", c.failAny, c.minSev, got, c.want)
-		}
-	}
-}
-
-// TestFailOnSeverity uses a 400-only SUT (which yields a threshold WARNING
-// finding but no criticals) to check the severity gate end to end.
-func TestFailOnSeverity(t *testing.T) {
-	sut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-	}))
-	defer sut.Close()
-	args := func(extra ...string) []string {
-		return append([]string{"--target", sut.URL, "--get", "/", "--users", "5"}, extra...)
-	}
-
-	// critical-only gate: there are no criticals, so the run is not failed.
-	captureStdout(t, func() error { return runScenario(args("--fail-on-severity", "critical")) })
-
-	// warning gate: the threshold warning trips it.
-	if _, err := captureStdoutErr(t, func() error { return runScenario(args("--fail-on-severity", "warning")) }); !errors.Is(err, errFindings) {
-		t.Fatalf("warning gate err = %v, want errFindings", err)
-	}
-
-	// an invalid severity is rejected before the run starts.
-	if err := runScenario(args("--fail-on-severity", "bogus")); err == nil {
-		t.Error("invalid --fail-on-severity should error")
-	}
-}
-
 func TestRunScenarioArgErrors(t *testing.T) {
 	if err := runScenario([]string{}); err == nil {
 		t.Error("no scenario file and no flags should error")
@@ -359,30 +401,30 @@ func TestRunScenarioArgErrors(t *testing.T) {
 }
 
 // TestRunFailedStatusNoKillReason covers the failed/killed terminal-state error:
-// a "failed" run usually carries no kill reason, so the error must read "run
-// failed" with no dangling colon; a "killed" run with a reason keeps it.
+// a "failed" run usually carries no kill reason, so the error must end without a
+// dangling colon; a "killed" run with a reason keeps it.
 func TestRunFailedStatusNoKillReason(t *testing.T) {
 	failed := fakeEngine("failed", "")
 	defer failed.Close()
 	_, err := captureStdoutErr(t, func() error {
-		return runScenario([]string{"--target", "http://sut.invalid", "--get", "/", "--engine", failed.URL})
+		return runScenario([]string{"--target", "http://sut.invalid", "--yes", "--get", "/", "--engine", failed.URL})
 	})
 	if err == nil {
 		t.Fatal("failed run should return an error")
 	}
-	if got := err.Error(); got != "run failed" {
-		t.Errorf("error = %q, want %q (no dangling colon for an empty kill reason)", got, "run failed")
+	if got := err.Error(); got != "the run failed" {
+		t.Errorf("error = %q, want %q (no dangling colon for an empty kill reason)", got, "the run failed")
 	}
 
 	killed := fakeEngine("killed", "circuit breaker tripped")
 	defer killed.Close()
 	_, err = captureStdoutErr(t, func() error {
-		return runScenario([]string{"--target", "http://sut.invalid", "--get", "/", "--engine", killed.URL})
+		return runScenario([]string{"--target", "http://sut.invalid", "--yes", "--get", "/", "--engine", killed.URL})
 	})
 	if err == nil {
 		t.Fatal("killed run should return an error")
 	}
-	if got := err.Error(); got != "run killed: circuit breaker tripped" {
+	if got := err.Error(); got != "the run was stopped before its end: circuit breaker tripped" {
 		t.Errorf("error = %q, want the reason appended", got)
 	}
 }
@@ -478,7 +520,7 @@ func TestRunSourcePoolShipsReferenceToEngine(t *testing.T) {
 		t.Fatalf("write scenario: %v", err)
 	}
 
-	if _, err := captureStdoutErr(t, func() error { return runScenario([]string{file, "--engine", eng.URL}) }); err != nil {
+	if _, err := captureStdoutErr(t, func() error { return runScenario([]string{file, "--yes", "--engine", eng.URL}) }); err != nil {
 		t.Fatalf("a source pool against --engine must be accepted, got: %v", err)
 	}
 
@@ -518,49 +560,24 @@ func TestRunSourcePoolShipsReferenceToEngine(t *testing.T) {
 	}
 }
 
-// TestRunAuthExpiryNoteEndToEnd pins TASK 2 end to end: a SUT that rejects with
-// 401 makes the run report carry the non-failing "auth may have expired" note,
-// while a clean SUT carries none. The note is observability only — the 401 run is
-// not failed by it (no --fail-on-findings here), and no auth finding is raised.
-func TestRunAuthExpiryNoteEndToEnd(t *testing.T) {
-	rejecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-	}))
-	defer rejecting.Close()
-
-	out := captureStdout(t, func() error {
-		return runScenario([]string{"--target", rejecting.URL, "--get", "/", "--users", "5", "--json"})
-	})
-	var rep cliReport
-	if err := json.Unmarshal([]byte(out), &rep); err != nil {
-		t.Fatalf("parse report json: %v\n%s", err, out)
-	}
-	if len(rep.Notes) == 0 {
-		t.Fatalf("a 401-clustered run must carry an auth-expiry note; report: %+v", rep)
-	}
-	var found bool
-	for _, n := range rep.Notes {
-		if strings.Contains(strings.ToLower(n), "auth") && strings.Contains(n, "401") {
-			found = true
+// TestRejectedTokensInTheReport: a run in which the server refuses everybody says that a
+// token may be to blame, and one with answers says nothing about it.
+func TestRejectedTokensInTheReport(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusUnauthorized} {
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
+		defer target.Close()
+		rep := parseReport(t, captureStdout(t, func() error {
+			return runScenario([]string{"--target", target.URL, "--get", "/", "--users", "5", "--json"})
+		}))
+		if status == http.StatusOK {
+			if len(rep.Notes) > 0 {
+				t.Errorf("nothing was refused, but it says %v", rep.Notes)
+			}
+			continue
 		}
-	}
-	if !found {
-		t.Errorf("notes %v should include the 401 auth-expiry note", rep.Notes)
-	}
-
-	clean := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer clean.Close()
-	cleanOut := captureStdout(t, func() error {
-		return runScenario([]string{"--target", clean.URL, "--get", "/", "--users", "5", "--json"})
-	})
-	var cleanRep cliReport
-	if err := json.Unmarshal([]byte(cleanOut), &cleanRep); err != nil {
-		t.Fatalf("parse clean report json: %v\n%s", err, cleanOut)
-	}
-	if len(cleanRep.Notes) != 0 {
-		t.Errorf("a clean run must carry no notes, got %v", cleanRep.Notes)
+		if len(rep.Notes) != 1 || !strings.Contains(rep.Notes[0]["en"], "token") || !strings.Contains(rep.Notes[0]["ko"], "토큰") {
+			t.Errorf("the report should mention the token, got %v", rep.Notes)
+		}
 	}
 }
 
@@ -709,6 +726,47 @@ func TestRunAuthSourceOverridesScenarioAuth(t *testing.T) {
 	}
 }
 
+// TestTheTokensGoBeforeTheOneInTheSteps: the steps have the login of whoever made the file or
+// copied the request. With a token for everybody at hand, nobody comes as that person, and the
+// server gets the header in the form it had.
+func TestTheTokensGoBeforeTheOneInTheSteps(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		file := filepath.Join(dir, name)
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	pool := write("pool.csv", "subject,token\nalice,tok-alice\nbob,tok-bob\n")
+	sut, seenFn := authSeenSUT(t)
+	fixed := write("scenario.yaml", "target: "+sut.URL+"\nflow:\n  - {id: a, request: GET /a, headers: {authorization: Token mine}}\n")
+	pasted := write("mine.txt", "curl '"+sut.URL+"/a' -H 'authorization: Token mine' -H 'cookie: sid=mine'")
+	const note = "The visitors used the logins given under auth, not the one that is written in the steps (Authorization)."
+	for _, args := range [][]string{{fixed}, {"--target", sut.URL, "--get", "/a", "--curl", pasted}} {
+		earlier := seenFn()
+		var out string
+		before, err := captureStderr(t, func() (err error) {
+			out, err = captureStdoutErr(t, func() error { return runScenario(append(args, "--users", "2", "--auth-source", "file:"+pool)) })
+			return err
+		})
+		if err != nil {
+			t.Fatalf("%v: %v\n%s%s", args, err, before, out)
+		}
+		seen := seenFn()
+		if a, b := seen["Token tok-alice"]-earlier["Token tok-alice"], seen["Token tok-bob"]-earlier["Token tok-bob"]; a != 1 || b != 1 || seen["Token mine"] != 0 {
+			t.Errorf("%v: headers seen: %v, want one more of alice and of bob", args, seen)
+		}
+		if said := strings.Join(strings.Fields(out), " "); !strings.Contains(strings.ToLower(said), strings.ToLower(note)) {
+			t.Errorf("%v: the answer should say whose logins were used\n%s", args, out)
+		}
+		// Only the cookie is the same for all.
+		if pasted := len(args) > 1; strings.Contains(before, "goes with every step") != pasted || strings.Contains(before, "(Cookie)") != pasted {
+			t.Errorf("%v: %s", args, before)
+		}
+	}
+}
+
 // TestRunAuthSourceErrors covers the clear-failure paths: a malformed flag form
 // (no scheme), an unknown scheme, a missing file, and an unset env var must each
 // error before or during expansion rather than silently running unauthenticated.
@@ -721,10 +779,11 @@ func TestRunAuthSourceErrors(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"no scheme", []string{file, "--auth-source", "./pool.csv"}, "auth-source"},
-		{"unknown scheme", []string{file, "--auth-source", "vault:/secret"}, "auth-source"},
-		{"missing file", []string{file, "--auth-source", "file:/no/such/pool.csv"}, "credential source"},
-		{"unset env", []string{file, "--auth-source", "env:TMULA_DEFINITELY_UNSET"}, "credential source"},
+		{"the token itself", []string{file, "--auth-source", "s3cret"}, "takes env:TOKEN"},
+		{"unknown scheme", []string{file, "--auth-source", "vault:s3cret"}, "takes env:TOKEN"},
+		{"no name", []string{file, "--auth-source", "env:"}, "takes env:TOKEN"},
+		{"missing file", []string{file, "--auth-source", "file:/no/such/pool.csv"}, `there is no file "/no/such/pool.csv"`},
+		{"unset env", []string{file, "--auth-source", "env:s3cret"}, "names a variable that is empty"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -735,7 +794,27 @@ func TestRunAuthSourceErrors(t *testing.T) {
 			if !strings.Contains(err.Error(), c.want) {
 				t.Errorf("%s: error = %q, want it to mention %q", c.name, err, c.want)
 			}
+			if strings.Contains(err.Error(), "s3cret") {
+				t.Errorf("%s: the error repeats what may be a token: %q", c.name, err)
+			}
 		})
+	}
+}
+
+// TestAuthSourceNextDoor: the file may lie anywhere, also above the current folder.
+func TestAuthSourceNextDoor(t *testing.T) {
+	dir := t.TempDir()
+	here := filepath.Join(dir, "here")
+	if err := os.Mkdir(here, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tokens.txt"), []byte("one\ntwo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(here)
+	pool, err := resolveAuthSourceFlag("file:../tokens.txt", "", english)
+	if err != nil || len(pool.Entries) != 2 {
+		t.Errorf("pool = %v, %v; want the two tokens", pool, err)
 	}
 }
 
@@ -764,50 +843,29 @@ func TestRunInlinePoolStillRejectedAgainstEngine(t *testing.T) {
 	if err == nil {
 		t.Fatal("an inline credential pool against a remote --engine must be rejected")
 	}
-	if !strings.Contains(err.Error(), "credential pool is not supported against a remote") {
-		t.Errorf("rejection should explain the secret cannot cross the wire, got: %v", err)
+	if !strings.Contains(err.Error(), "without --engine") {
+		t.Errorf("the refusal should say what to do, got: %v", err)
 	}
 }
 
-// TestEnrichTimeoutErrForPrewarmingAuth pins the timeout-hint shape: when the run
-// deadline fires on a login/bootstrap scenario, the error names the account count, the
-// 16-way prewarm bound, and --timeout. A non-timeout error, or a non-prewarming
-// strategy, passes through unchanged.
-func TestEnrichTimeoutErrForPrewarmingAuth(t *testing.T) {
-	deadCtx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
-	defer cancel()
-	time.Sleep(time.Millisecond) // ensure the deadline has passed
-
-	loginSpec := api.RunSpec{
-		CredentialPool: &domain.CredentialPool{ID: "p", Strategy: domain.CredLogin},
-		UserCount:      5000,
-	}
-	base := fmt.Errorf("run did not finish within the timeout")
-	got := enrichTimeoutErr(deadCtx, base, loginSpec, 30*time.Second)
-	for _, needle := range []string{"5000 account", "16 at a time", "--timeout", "30s", "login"} {
-		if !strings.Contains(got.Error(), needle) {
-			t.Errorf("enriched timeout should mention %q, got %q", needle, got.Error())
+// TestTookTooLong: the advice is always the same, but where every visitor signs in
+// first, that is most likely what took the time.
+func TestTookTooLong(t *testing.T) {
+	for strategy, signsIn := range map[domain.CredentialStrategy]bool{
+		domain.CredLogin: true, domain.CredBootstrapSignup: true, domain.CredPool: false,
+	} {
+		spec := api.RunSpec{CredentialPool: &domain.CredentialPool{ID: "p", Strategy: strategy}, UserCount: 5000}
+		got := tookTooLong(english, 30*time.Second, spec).Error()
+		if !strings.Contains(got, "not over after 30s") || !strings.Contains(got, "--timeout") {
+			t.Errorf("%s: want the limit and how to raise it, got %q", strategy, got)
 		}
-	}
-
-	// bootstrap-signup also prewarms — it gets the hint too.
-	bootSpec := api.RunSpec{
-		CredentialPool: &domain.CredentialPool{ID: "p", Strategy: domain.CredBootstrapSignup},
-		UserCount:      200,
-	}
-	if got := enrichTimeoutErr(deadCtx, base, bootSpec, time.Minute); !strings.Contains(got.Error(), "200 account") {
-		t.Errorf("bootstrap timeout should name the account count, got %q", got.Error())
-	}
-
-	// A non-timeout error (ctx not expired) is not enriched.
-	liveCtx := context.Background()
-	if got := enrichTimeoutErr(liveCtx, base, loginSpec, time.Minute); got.Error() != base.Error() {
-		t.Errorf("a non-timeout error must pass through unchanged, got %q", got.Error())
-	}
-
-	// A non-prewarming strategy (pool) is not enriched even on timeout.
-	poolSpec := api.RunSpec{CredentialPool: &domain.CredentialPool{ID: "p", Strategy: domain.CredPool}, UserCount: 100}
-	if got := enrichTimeoutErr(deadCtx, base, poolSpec, time.Minute); got.Error() != base.Error() {
-		t.Errorf("a pool run should not get the prewarm timeout hint, got %q", got.Error())
+		if said := strings.Contains(got, "sign in 5,000 visitors first, 16 at a time"); said != signsIn {
+			t.Errorf("%s: names the sign-ins = %v, want %v: %q", strategy, said, signsIn, got)
+		}
+		// Visitors who keep coming sign in on arrival.
+		spec.Probe = &domain.Probe{}
+		if got := tookTooLong(english, 30*time.Second, spec).Error(); strings.Contains(got, "sign in") {
+			t.Errorf("%s: nobody signs in first here: %q", strategy, got)
+		}
 	}
 }

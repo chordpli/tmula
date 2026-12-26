@@ -14,6 +14,24 @@ import (
 	"github.com/chordpli/tmula/server/internal/store"
 )
 
+// runOnce creates and runs an experiment against sut, waits for it to complete,
+// and returns the run id.
+func runOnce(t *testing.T, cpURL, sutURL string, users int) string {
+	t.Helper()
+	resp := postJSON(t, cpURL+"/experiments", specFor(sutURL, users))
+	var created struct{ ID string }
+	decode(t, resp, &created)
+
+	resp = postJSON(t, cpURL+"/experiments/"+created.ID+"/run", nil)
+	var run struct {
+		RunID string `json:"runId"`
+	}
+	decode(t, resp, &run)
+
+	waitForStatus(t, cpURL+"/runs/"+run.RunID+"/report", domain.RunCompleted, 3*time.Second)
+	return run.RunID
+}
+
 // newCPWithStore is like newCP but injects an explicit store so a test can assert
 // what was persisted and drive the serve-from-store path. It returns the server
 // (for cache surgery), its HTTP test server, the store, and a cleanup func.
@@ -234,33 +252,6 @@ func TestDefaultStoreIsInMemory(t *testing.T) {
 	decode(t, resp, &rep)
 	if rep.Run.Status != domain.RunCompleted {
 		t.Errorf("default-store report after eviction = %q, want completed", rep.Run.Status)
-	}
-}
-
-// TestCompareRunsServedFromStore: the run-to-run comparison must still render
-// when one side has been evicted to the store, since compareRuns now rebuilds
-// each side through the same store fallback.
-func TestCompareRunsServedFromStore(t *testing.T) {
-	sut := sutOK()
-	defer sut.Close()
-	srv, cp, _, closeCP := newCPWithStore(t)
-	defer closeCP()
-
-	a := runOnce(t, cp.URL, sut.URL, 4)
-	b := runOnce(t, cp.URL, sut.URL, 3)
-	evict(srv, domain.ID(a)) // A is now store-only; B stays live.
-
-	resp, err := http.Get(cp.URL + "/runs/compare?a=" + a + "&b=" + b)
-	if err != nil {
-		t.Fatalf("compare: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("compare with a store-only run = %d, want 200", resp.StatusCode)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(body), a) || !strings.Contains(string(body), b) {
-		t.Errorf("compare HTML should name both runs %q and %q", a, b)
 	}
 }
 

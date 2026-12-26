@@ -9,16 +9,13 @@ import (
 )
 
 // RateFunc maps elapsed run time to the instantaneous arrival rate in
-// arrivals/sec. It is the open-model analogue of load.LoadStrategy: the same
-// shape logic (constant/ramp/spike/soak), but expressed as a continuous rate the
-// Poisson scheduler samples, rather than a target concurrency.
+// arrivals/sec, which the Poisson scheduler samples.
 type RateFunc func(elapsed time.Duration) float64
 
 // NewRateFunc builds a RateFunc from an arrival profile. The peak rate is the
 // headline arrivals/sec; the start rate is the ramp/spike baseline. When PeakRate
-// is zero the StartRate is used as the level (mirroring how load.NewStrategy
-// falls back from PeakConcurrency to StartConcurrency), so a constant profile can
-// be specified with either field.
+// is zero the StartRate is used as the level, so a constant profile can be specified
+// with either field.
 func NewRateFunc(p domain.ArrivalProfile) (RateFunc, error) {
 	if !p.Shape.Valid() {
 		return nil, fmt.Errorf("workload: invalid arrival shape %q", p.Shape)

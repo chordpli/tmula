@@ -1,52 +1,20 @@
-# tmula demo — one command to try the whole thing, no Go/Node toolchain.
+# Try tmula without installing anything:
 #
-#   docker compose up        # build (first run) + start, then open http://localhost:8080
+#   docker compose up        and open http://localhost:8080
 #
-# Three services share one network. The control plane reaches the example SUTs by
-# their service name, so in the web console set BOTH the Base URL and the
-# Allowlist to that name (the UI does not auto-derive the host):
-#   shop       ->  Base URL http://sample-api:9000      · Allowlist  sample-api
-#   ticketing  ->  Base URL http://ticketing-api:9100   · Allowlist  ticketing-api
-# The presets' default localhost URLs are for `make demo`; in Docker use the names above.
-name: tmula-demo
+# This tests a small shop with planted faults. For a server of your own:
+#
+#   docker compose run --rm --service-ports tmula serve --addr 0.0.0.0:8080 --no-browser
+#
+# Seen from inside the container, a server on your own computer is
+# http://host.docker.internal:3000, not http://localhost:3000.
+name: tmula
 
 services:
   tmula:
-    build:
-      context: .
-      args:
-        VERSION: docker-compose
-    image: tmula-demo:local
-    command: ["tmula", "--role", "local", "--addr", ":8080"]
+    build: .
+    command: ["demo", "--addr", "0.0.0.0:8080", "--no-browser"]
     ports:
-      - "8080:8080"
-    depends_on:
-      - sample-api
-      - ticketing-api
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-      start_period: 5s
-    restart: unless-stopped
-
-  # Branching-shop example API (the `shop` preset's target).
-  sample-api:
-    image: tmula-demo:local
-    command: ["sample-api"]
-    environment:
-      SAMPLE_API_ADDR: ":9000"
-    ports:
-      - "9000:9000"
-    restart: unless-stopped
-
-  # Concert-ticketing example API (the `ticketing` preset's target).
-  ticketing-api:
-    image: tmula-demo:local
-    command: ["ticketing-api"]
-    environment:
-      TICKETING_API_ADDR: ":9100"
-    ports:
-      - "9100:9100"
-    restart: unless-stopped
+      - "127.0.0.1:8080:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

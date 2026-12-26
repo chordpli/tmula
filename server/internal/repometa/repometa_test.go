@@ -7,6 +7,7 @@ package repometa
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -32,6 +33,24 @@ func readRootFile(t *testing.T, name string) string {
 		t.Fatalf("read %s: %v", name, err)
 	}
 	return string(b)
+}
+
+// TestOneVersionOfGo: whoever follows the README, builds the image or a release does it with
+// the version that go.mod asks for.
+func TestOneVersionOfGo(t *testing.T) {
+	want := regexp.MustCompile(`(?m)^go (1\.\d+)`).FindStringSubmatch(readRootFile(t, "go.mod"))[1]
+	for file, names := range map[string]string{
+		"README.md":                     `Go (1\.\d+)`,
+		"README.ko.md":                  `Go (1\.\d+)`,
+		"Dockerfile":                    `golang:(1\.\d+)`,
+		".github/workflows/ci.yml":      `go-version: '(1\.\d+)'`,
+		".github/workflows/release.yml": `go-version: '(1\.\d+)'`,
+	} {
+		got := regexp.MustCompile(names).FindStringSubmatch(readRootFile(t, file))
+		if got == nil || got[1] != want {
+			t.Errorf("%s: %q, but go.mod has Go %s", file, got, want)
+		}
+	}
 }
 
 // TestLicenseIsApache2 pins the LICENSE file to the canonical Apache-2.0 text.

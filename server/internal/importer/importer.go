@@ -1,7 +1,5 @@
-// Package importer scaffolds a tmula scenario from an existing API description —
-// an OpenAPI document or a recorded HAR file — so a user does not have to author
-// the flow by hand. The output is a scenariofile.Scenario the operator then
-// edits and runs; it is a starting point, not a finished load test.
+// Package importer makes a journey out of what a user has already: the access log of a
+// server, a recording of the browser (HAR) or an OpenAPI document.
 //
 // It deliberately parses only the subset of each format it needs into local
 // structs (decoded with the already-vendored sigs.k8s.io/yaml / encoding/json),
@@ -9,6 +7,7 @@
 package importer
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -18,7 +17,18 @@ import (
 
 	"sigs.k8s.io/yaml"
 
+	"github.com/chordpli/tmula/server/internal/domain"
+	"github.com/chordpli/tmula/server/internal/load"
 	"github.com/chordpli/tmula/server/internal/scenariofile"
+)
+
+var (
+	errNoPaths = domain.Tell(
+		"this OpenAPI document describes no requests to send",
+		"이 OpenAPI 문서에는 보낼 수 있는 요청이 없어요")
+	errNothingRecorded = domain.Tell(
+		"this HAR recording holds no request that can be repeated",
+		"이 HAR 기록에는 다시 보낼 수 있는 요청이 없어요")
 )
 
 // httpMethods are the path-item keys treated as operations (OpenAPI mixes
@@ -29,41 +39,53 @@ var httpMethods = map[string]bool{
 
 // FromOpenAPI builds a scenario from an OpenAPI 3 (servers) or Swagger 2
 // (host/basePath) document in YAML or JSON. Each path+method becomes a flow
-// step. The target is the first server URL when absolute; otherwise the caller
-// must supply one (Scenario.Target is left blank).
+// step. The target is the address of the first server; if it names none, the caller
+// must supply one (Scenario.Target is left blank). The path of that server is part of
+// every step, so that it stays when the user names another server.
+//
+// Some steps are in the scenario but left out of the run (Scenario.Skip): those that
+// delete something, and those whose address needs an id the document gives no example of.
 func FromOpenAPI(data []byte) (scenariofile.Scenario, error) {
 	var doc openAPIDoc
 	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return scenariofile.Scenario{}, fmt.Errorf("importer: parse openapi: %w", err)
+		return scenariofile.Scenario{}, domain.Tell(
+			fmt.Sprintf("this OpenAPI document cannot be read: %v", err),
+			fmt.Sprintf("이 OpenAPI 문서를 읽을 수 없어요: %v", err))
 	}
 	if len(doc.Paths) == 0 {
-		return scenariofile.Scenario{}, fmt.Errorf("importer: openapi has no paths")
+		return scenariofile.Scenario{}, errNoPaths
 	}
 
 	ops := collectOperations(doc.Paths)
 	if len(ops) == 0 {
-		return scenariofile.Scenario{}, fmt.Errorf("importer: openapi has no usable operations")
+		return scenariofile.Scenario{}, errNoPaths
 	}
 
 	// Derive the auth block (and how to inject the auth header) from the document's
 	// security schemes. Best-effort: a doc with no scheme yields a nil derivation,
 	// so an unsecured spec imports byte-for-byte as before. The login op (if any) is
 	// found from the same operation list, so this runs after collectOperations.
-	derived := deriveAuth(doc, ops)
+	target, base := doc.servedAt()
+	derived := deriveAuth(doc, base, ops)
 	topLevel := doc.topLevelSecurity()
 
 	flow := make([]scenariofile.Step, 0, len(ops))
+	var skip []domain.ID
 	ids := newIDSet()
 	for _, o := range ops {
 		// A path with a space or control char would yield a malformed request line
 		// ("METHOD /pa th"); drop it so the scenario stays runnable.
-		if !safeRequestPath(o.path) {
+		path, filled := doc.address(o)
+		if !safeRequestPath(path) {
 			continue
 		}
 		step := scenariofile.Step{
 			ID:      ids.unique(stepID(o.op.OperationID, o.method, o.path)),
-			Request: strings.ToUpper(o.method) + " " + o.path,
-			Body:    bodyExample(o.op),
+			Request: strings.ToUpper(o.method) + " " + base + path,
+			Body:    scenariofile.Payload(bodyExample(o.op)),
+		}
+		if !filled || load.Deletes(o.method, o.path, o.op.OperationID) {
+			skip = append(skip, domain.ID(step.ID))
 		}
 		// Inject the auth material on operations the security requirement covers (and
 		// never on the login endpoint itself — minting a token is unauthenticated).
@@ -85,10 +107,10 @@ func FromOpenAPI(data []byte) (scenariofile.Scenario, error) {
 		flow = append(flow, step)
 	}
 	if len(flow) == 0 {
-		return scenariofile.Scenario{}, fmt.Errorf("importer: openapi has no usable operations")
+		return scenariofile.Scenario{}, errNoPaths
 	}
 
-	sc := scenariofile.Scenario{Target: openAPITarget(doc), Flow: flow}
+	sc := scenariofile.Scenario{Target: target, Flow: flow, Skip: skip}
 	if derived != nil {
 		sc.Auth = derived.auth
 	}
@@ -96,11 +118,6 @@ func FromOpenAPI(data []byte) (scenariofile.Scenario, error) {
 	// openIdConnect discovery pointer) across ALL declared schemes, independent of
 	// which one (if any) was derivable above.
 	sc.AuthAdvisories = deriveAuthAdvisories(doc.parseSecuritySchemes())
-	// Offer a signup suggestion when a register/signup operation exists, independent
-	// of the primary auth above (a login may be the primary auth while a signup is
-	// suggested separately). Best-effort: no register op yields no suggestion, so a
-	// spec without one imports unchanged.
-	sc.SuggestedSignup = deriveSignup(ops)
 	return sc, nil
 }
 
@@ -124,6 +141,7 @@ type apiOp struct {
 	path   string
 	method string
 	op     operation
+	shared []parameter // what the operations of the path have in common
 }
 
 // collectOperations flattens the path→method map into operations ordered for a
@@ -134,13 +152,15 @@ type apiOp struct {
 func collectOperations(paths map[string]map[string]json.RawMessage) []apiOp {
 	var ops []apiOp
 	for path, methods := range paths {
+		var shared []parameter
+		_ = json.Unmarshal(methods["parameters"], &shared) // best effort, like the rest
 		for method, raw := range methods {
 			if !httpMethods[strings.ToLower(method)] {
 				continue
 			}
 			var op operation
 			_ = json.Unmarshal(raw, &op) // best-effort; only operationId/body used
-			ops = append(ops, apiOp{path: path, method: strings.ToLower(method), op: op})
+			ops = append(ops, apiOp{path: path, method: strings.ToLower(method), op: op, shared: shared})
 		}
 	}
 	sort.Slice(ops, func(i, j int) bool {
@@ -197,9 +217,7 @@ func journeyStage(o apiOp) int {
 }
 
 // loginKeywords are the substrings (case-insensitive) that mark an operationId or
-// path as an authentication / token-minting step. They drive journeyStage's "stage
-// 0" ordering for OpenAPI and the HAR importer's login-request discovery, so the
-// two paths agree on what a login endpoint looks like.
+// path as something that comes before everything else: signing up or in.
 var loginKeywords = []string{
 	"login", "signin", "sign-in", "logon", "oauth", "/token", "session", "register", "signup", "sign-up",
 }
@@ -241,84 +259,24 @@ func pathDepth(p string) int {
 	return strings.Count(p, "/") + 1
 }
 
-// FromHAR builds a scenario from a recorded HAR file: each captured request
-// becomes a flow step, in order, so the scenario replays the session. Only
-// requests sharing the first request's origin are kept (third-party/asset calls
-// are dropped). The target is that origin.
-func FromHAR(data []byte) (scenariofile.Scenario, error) {
-	var h harDoc
-	if err := json.Unmarshal(data, &h); err != nil {
-		return scenariofile.Scenario{}, fmt.Errorf("importer: parse har: %w", err)
-	}
-	if len(h.Log.Entries) == 0 {
-		return scenariofile.Scenario{}, fmt.Errorf("importer: har has no entries")
-	}
-
-	var target string
-	flow := make([]scenariofile.Step, 0, len(h.Log.Entries))
-	// keptFor[i] is the flow index produced by entry i, or -1 if the entry was
-	// dropped (cross-origin, malformed path). It lets the auth extractor map a HAR
-	// entry (the login call, the auth-bearing requests) back onto the emitted steps.
-	keptFor := make([]int, len(h.Log.Entries))
-	ids := newIDSet()
-	for i, e := range h.Log.Entries {
-		keptFor[i] = -1
-		u, err := url.Parse(e.Request.URL)
-		if err != nil || u.Host == "" {
-			continue
-		}
-		origin := u.Scheme + "://" + u.Host
-		if target == "" {
-			target = origin
-		}
-		if origin != target {
-			continue // drop cross-origin (analytics, CDNs, ...)
-		}
-		path := u.Path
-		if path == "" {
-			path = "/"
-		}
-		if u.RawQuery != "" {
-			path += "?" + u.RawQuery
-		}
-		// url.Parse decodes a percent-encoded control char (e.g. %0a) into a real
-		// newline in u.Path; together with spaces these break the "METHOD /path"
-		// request line, so drop the entry rather than emit a malformed step.
-		if !safeRequestPath(path) {
-			continue
-		}
-		method := strings.ToUpper(e.Request.Method)
-		var body string
-		if e.Request.PostData != nil {
-			body = e.Request.PostData.Text
-		}
-		keptFor[i] = len(flow)
-		flow = append(flow, scenariofile.Step{
-			// Derive the id from path+query so two calls to the same path with
-			// different queries (/search?q=1 vs ?q=2) get distinct ids.
-			ID:      ids.unique(stepID("", method, path)),
-			Request: method + " " + path,
-			Body:    body,
-		})
-	}
-	if len(flow) == 0 {
-		return scenariofile.Scenario{}, fmt.Errorf("importer: har has no usable requests")
-	}
-
-	sc := scenariofile.Scenario{Target: target, Flow: flow}
-	// Auto-extract the captured auth: scan the entries for a live Authorization
-	// header / auth cookie and a login request, emit a login or pool auth block,
-	// and rewrite the replayed steps to carry Authorization: Bearer {{.token}}
-	// instead of the stale captured literal. Best-effort and resilient: a HAR with
-	// no auth yields no block, so an unauthenticated session imports unchanged.
-	extractHARAuth(&sc, h.Log.Entries, keptFor)
-	return sc, nil
-}
-
 // Marshal renders a scenario as a YAML document for writing to a file. It round-
-// trips through the json tags (sigs.k8s.io/yaml), so field names match the CLI.
+// trips through the json tags (sigs.k8s.io/yaml), so field names match the CLI. What a
+// template sends is called body, the way it is in a step and in the guide.
 func Marshal(s scenariofile.Scenario) ([]byte, error) {
-	b, err := yaml.Marshal(s)
+	type template struct {
+		domain.APITemplate
+		Body string `json:"body,omitempty"`
+	}
+	doc := struct {
+		scenariofile.Scenario
+		Templates map[domain.ID]template `json:"templates,omitempty"`
+	}{Scenario: s, Templates: map[domain.ID]template{}}
+	for id, t := range s.Templates {
+		body := t.PayloadTemplate
+		t.PayloadTemplate = ""
+		doc.Templates[id] = template{t, body}
+	}
+	b, err := yaml.Marshal(doc)
 	if err != nil {
 		return nil, fmt.Errorf("importer: marshal scenario: %w", err)
 	}
@@ -329,7 +287,8 @@ func Marshal(s scenariofile.Scenario) ([]byte, error) {
 
 type openAPIDoc struct {
 	Servers []struct {
-		URL string `json:"url"`
+		URL       string            `json:"url"`
+		Variables map[string]sample `json:"variables"` // the values of its {places}
 	} `json:"servers"`
 	Host     string                                `json:"host"`     // swagger 2
 	BasePath string                                `json:"basePath"` // swagger 2
@@ -340,15 +299,18 @@ type openAPIDoc struct {
 	// a single malformed scheme is skipped rather than failing the whole parse.
 	Components struct {
 		SecuritySchemes map[string]json.RawMessage `json:"securitySchemes"`
+		Parameters      map[string]parameter       `json:"parameters"`
 	} `json:"components"`
+	Parameters map[string]parameter `json:"parameters"` // swagger 2
 	// Security is the top-level default security requirement applied to every
 	// operation that does not override it. Raw so a malformed value is non-fatal.
 	Security json.RawMessage `json:"security"`
 }
 
 type operation struct {
-	OperationID string   `json:"operationId"`
-	Tags        []string `json:"tags"`
+	OperationID string      `json:"operationId"`
+	Tags        []string    `json:"tags"`
+	Parameters  []parameter `json:"parameters"`
 	RequestBody *struct {
 		Content map[string]struct {
 			Example  json.RawMessage `json:"example"`
@@ -363,59 +325,36 @@ type operation struct {
 	Security *[]securityRequirement `json:"security"`
 }
 
-// harDoc is the subset of a HAR file the importer reads. Beyond the request line
-// and body (used to build a step), it now also reads request Headers and Cookies —
-// to discover the live Authorization/auth-cookie credential — and the response
-// Content/Headers, so a login entry can be recognized by a token in its response
-// (via load.DetectCredential, reusing E1). Every added field is optional: a HAR
-// that omits them parses exactly as before.
-type harDoc struct {
-	Log struct {
-		Entries []harEntry `json:"entries"`
-	} `json:"log"`
-}
-
-type harEntry struct {
-	Request struct {
-		Method   string  `json:"method"`
-		URL      string  `json:"url"`
-		Headers  []harNV `json:"headers"`
-		Cookies  []harNV `json:"cookies"`
-		PostData *struct {
-			Text string `json:"text"`
-		} `json:"postData"`
-	} `json:"request"`
-	Response struct {
-		Headers []harNV `json:"headers"`
-		Content struct {
-			Text string `json:"text"`
-		} `json:"content"`
-	} `json:"response"`
-}
-
-// harNV is a HAR name/value pair, the shape HAR uses for request/response headers
-// and cookies.
-type harNV struct {
-	Name  string `json:"name"`
-	Value string `json:"value"`
-}
-
-// openAPITarget derives a base URL from a v3 server or a v2 host/basePath. A
-// relative or absent server yields "" — the caller then requires --target.
-func openAPITarget(doc openAPIDoc) string {
-	if len(doc.Servers) > 0 {
-		if u, err := url.Parse(doc.Servers[0].URL); err == nil && u.IsAbs() {
-			return strings.TrimSuffix(doc.Servers[0].URL, "/")
-		}
-	}
-	if doc.Host != "" {
+// servedAt tells where the API is: the address of the server, and the path that goes in
+// front of all the paths in the document. Either can be missing.
+func (d openAPIDoc) servedAt() (address, base string) {
+	where := d.BasePath
+	if d.Host != "" {
 		scheme := "https"
-		if len(doc.Schemes) > 0 {
-			scheme = doc.Schemes[0]
+		if len(d.Schemes) > 0 {
+			scheme = d.Schemes[0]
 		}
-		return strings.TrimSuffix(scheme+"://"+doc.Host+doc.BasePath, "/")
+		where = scheme + "://" + d.Host + "/" + strings.TrimLeft(d.BasePath, "/")
 	}
-	return ""
+	if len(d.Servers) > 0 {
+		first := d.Servers[0]
+		where = strings.TrimSpace(placeholderRE.ReplaceAllStringFunc(first.URL, func(open string) string {
+			return parameter{sample: first.Variables[open[1:len(open)-1]]}.value()
+		}))
+	}
+	u, err := url.Parse(where)
+	if err != nil || u.Opaque != "" { // localhost:3000/api
+		if u, err = url.Parse("http://" + where); err != nil {
+			return "", ""
+		}
+	}
+	if u.Host != "" {
+		address = (&url.URL{Scheme: cmp.Or(u.Scheme, "https"), User: u.User, Host: u.Host}).String()
+	}
+	if path := strings.Trim(u.EscapedPath(), "/"); path != "" {
+		base = "/" + path
+	}
+	return address, base
 }
 
 // bodyExample returns a compact JSON body from an operation's requestBody
@@ -489,7 +428,7 @@ func sanitize(s string) string {
 	prevUnderscore := false
 	for _, r := range s {
 		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case unicode.IsLetter(r), unicode.IsDigit(r), unicode.IsMark(r):
 			b.WriteRune(r)
 			prevUnderscore = false
 		default:

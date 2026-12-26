@@ -22,6 +22,14 @@ import (
 // and records its sub — proving each worker signed with the right key for the
 // right principal, with zero unauthorized requests.
 func TestDistributedMintRunAcrossWorkers(t *testing.T) {
+	for name, header := range map[string]string{"where the step says": "Bearer {{.token}}", "in place of somebody's": "Bearer t-me"} {
+		t.Run(name, func(t *testing.T) { mintAcrossWorkers(t, header) })
+	}
+}
+
+// mintAcrossWorkers sends six visitors from two machines. The header is what is written in the
+// step.
+func mintAcrossWorkers(t *testing.T, header string) {
 	const secret = "shared-mint-secret"
 	t.Setenv("TMULA_MINT_KEY", secret)
 
@@ -57,7 +65,7 @@ func TestDistributedMintRunAcrossWorkers(t *testing.T) {
 	spec := specFor(sut.URL, users)
 	spec.Graph = domain.ScenarioGraph{ID: "g", Nodes: []domain.Node{{ID: "a", APITemplateID: "ta"}}}
 	spec.Templates = map[domain.ID]domain.APITemplate{
-		"ta": {Method: "GET", Path: "/a", Headers: map[string]string{"Authorization": "Bearer {{.token}}"}},
+		"ta": {Method: "GET", Path: "/a", Headers: map[string]string{"Authorization": header}},
 	}
 	spec.Start = "a"
 	spec.MaxSteps = 1

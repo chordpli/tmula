@@ -1,9 +1,4 @@
-// Package gate decides whether a run's findings should fail a CI job relative
-// to a baseline run. It buckets findings into new / resolved / persisting /
-// suppressed using the report package's (category, evidenceRef) identity, and
-// applies an expiring known-issues list so accepted problems do not block
-// unrelated changes — but come back loudly once their expiry passes.
-//
-// It depends only on domain and report so the CLI can call into it without
-// pulling in the control plane.
+// Package gate decides whether a pipeline may go on after a run. There are two
+// questions: is anything wrong that nobody has accepted, and is anything wrong that was
+// not, or clearly less so, in an earlier run?
 package gate

@@ -3,6 +3,7 @@ package load
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,7 +14,7 @@ import (
 )
 
 // fakeAdapter is a deterministic in-memory SUT: it returns a fixed status and
-// latency per template path, so a run's stats and findings are reproducible
+// latency per template path, so what a run counts is reproducible
 // regardless of timing. An optional onSend hook lets a test observe concurrency.
 type fakeAdapter struct {
 	// byPath maps a rendered request path to the response the SUT returns for it.
@@ -40,26 +41,21 @@ func (f *fakeAdapter) Send(_ context.Context, req RenderedRequest) (Response, er
 
 // foldStats drives a closed run through the given runner-construction options and
 // folds every step (whether it arrived via the returned slice or a result sink)
-// into a fresh Collector + Aggregator, returning the run-wide stats and findings.
+// into a fresh Collector + Aggregator, returning the stats and what every step got.
 // It is the shared body the golden-compare test uses for both paths.
-func foldStats(t *testing.T, adapter Adapter, g domain.ScenarioGraph, tmpls map[domain.ID]domain.APITemplate, users []VirtualUser, useSink bool) (obs.Stats, []domain.Finding) {
+func foldStats(t *testing.T, adapter Adapter, g domain.ScenarioGraph, tmpls map[domain.ID]domain.APITemplate, users []VirtualUser, useSink bool) (obs.Stats, map[string]int) {
 	t.Helper()
 	collector := obs.NewCollector()
 	agg := obs.NewAggregator()
-	ts := time.Unix(0, 0) // fixed so first-seen ordering is identical across paths
 
 	fold := func(sr StepResult) {
-		cls := ""
-		if sr.Err != nil {
-			cls = "transport"
-		}
-		collector.Record(sr.Resp.StatusCode, sr.Resp.LatencyMs, cls)
+		collector.Record(sr.Resp.StatusCode, sr.Resp.LatencyMs, sr.Class())
 		agg.Add(obs.RequestObservation{
 			APIID:      sr.NodeID,
 			StatusCode: sr.Resp.StatusCode,
 			LatencyMs:  sr.Resp.LatencyMs,
-			ErrorClass: cls,
-			TS:         ts,
+			ErrorClass: sr.Class(),
+			SessionID:  sr.UserID,
 		})
 	}
 
@@ -81,20 +77,20 @@ func foldStats(t *testing.T, adapter Adapter, g domain.ScenarioGraph, tmpls map[
 			fold(sr)
 		}
 	}
-	cfg := obs.ClassifyConfig{ErrorRateThreshold: 0.2, AvailabilityRun: 5}
-	return collector.Snapshot(), agg.Classify("run-1", cfg)
+	got := make(map[string]int)
+	for _, o := range agg.Observations() {
+		got[fmt.Sprintf("%s: %s got %d after %v ms", o.SessionID, o.APIID, o.StatusCode, o.LatencyMs)]++
+	}
+	return collector.Snapshot(), got
 }
 
 // TestRunResultSinkMatchesSlice is the golden compare: a run folded from the
-// returned slice and the same run folded through a ResultSink must yield byte-for
-// byte identical stats and findings, so the streaming path is a drop-in for the
-// buffering one. The scenario mixes a healthy endpoint and a 500 endpoint so both
-// the threshold and contract classifiers fire.
+// returned slice and the same run folded through a ResultSink must have seen the same
+// requests, so the streaming path is a drop-in for the buffering one.
 func TestRunResultSinkMatchesSlice(t *testing.T) {
 	t.Parallel()
 
-	// a -> b: a is healthy (200), b returns 500 on the happy path (a contract
-	// violation, and enough errors to trip the error-rate threshold).
+	// a -> b: a is healthy, b always fails.
 	g := domain.ScenarioGraph{
 		ID:    "g",
 		Nodes: []domain.Node{{ID: "a", APITemplateID: "ta"}, {ID: "b", APITemplateID: "tb"}},
@@ -114,19 +110,14 @@ func TestRunResultSinkMatchesSlice(t *testing.T) {
 		users[i] = VirtualUser{ID: fmt.Sprintf("u%d", i)}
 	}
 
-	sliceStats, sliceFindings := foldStats(t, adapter, g, tmpls, users, false)
-	sinkStats, sinkFindings := foldStats(t, adapter, g, tmpls, users, true)
+	sliceStats, slice := foldStats(t, adapter, g, tmpls, users, false)
+	sinkStats, sink := foldStats(t, adapter, g, tmpls, users, true)
 
 	if !statsEqual(sliceStats, sinkStats) {
 		t.Fatalf("stats differ:\n slice = %+v\n sink  = %+v", sliceStats, sinkStats)
 	}
-	if !findingsEqual(sliceFindings, sinkFindings) {
-		t.Fatalf("findings differ:\n slice = %+v\n sink  = %+v", sliceFindings, sinkFindings)
-	}
-	// Sanity: the scenario actually exercised the classifiers (otherwise an empty
-	// equality is a hollow pass).
-	if len(sinkFindings) == 0 {
-		t.Fatal("expected findings from the 500 endpoint; the golden compare proved nothing")
+	if !maps.Equal(slice, sink) {
+		t.Fatalf("they saw different requests:\n slice = %v\n sink  = %v", slice, sink)
 	}
 	if sinkStats.Total != len(users)*2 {
 		t.Fatalf("total = %d, want %d (2 requests per user)", sinkStats.Total, len(users)*2)
@@ -146,33 +137,6 @@ func statsEqual(a, b obs.Stats) bool {
 	}
 	for code, n := range a.StatusCounts {
 		if b.StatusCounts[code] != n {
-			return false
-		}
-	}
-	return true
-}
-
-// findingsEqual reports whether two finding slices match on every classifier-
-// relevant field, order-independent (the Aggregator groups per API per category,
-// so the slice order can vary between runs). The per-API identity lives in the
-// Description and FirstSeen, both of which the fixed timestamp keeps stable across
-// the two paths.
-func findingsEqual(a, b []domain.Finding) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	key := func(f domain.Finding) string {
-		return fmt.Sprintf("%s|%s|%s|%s|%d", f.RunID, f.Category, f.Severity, f.Description, f.FirstSeen.UnixNano())
-	}
-	counts := make(map[string]int, len(a))
-	for _, f := range a {
-		counts[key(f)]++
-	}
-	for _, f := range b {
-		counts[key(f)]--
-	}
-	for _, n := range counts {
-		if n != 0 {
 			return false
 		}
 	}
@@ -311,18 +275,17 @@ func TestRunBoundsConcurrency(t *testing.T) {
 // seeds compare equal even though the bounded and unbounded pools may interleave
 // the sessions differently; identical keys+counts across the two runs means each
 // user walked the same seeded path both times. r already carries its concurrency
-// cap; a witnessing sink is layered on via a shallow copy so the cap is preserved.
+// cap, and gets a sink that counts.
 func orderedSteps(t *testing.T, r *Runner, g domain.ScenarioGraph, users []VirtualUser, seed int64) map[string]int {
 	t.Helper()
 	var mu sync.Mutex
 	out := make(map[string]int)
-	witness := *r
-	witness.resultSink = func(sr StepResult) {
+	r.resultSink = func(sr StepResult) {
 		mu.Lock()
 		out[fmt.Sprintf("%s->%s", sr.UserID, sr.NodeID)]++
 		mu.Unlock()
 	}
-	if _, err := witness.Run(context.Background(), g, "a", 5, users, seed); err != nil {
+	if _, err := r.Run(context.Background(), g, "a", 5, users, seed); err != nil {
 		t.Fatalf("ordered run: %v", err)
 	}
 	return out

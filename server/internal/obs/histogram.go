@@ -195,11 +195,6 @@ func (h *Histogram) Count() int64 { return h.count }
 // this is tracked precisely and is not subject to bucketing error.
 func (h *Histogram) Max() float64 { return h.max }
 
-// NumBuckets is the fixed number of bucket counters every Histogram carries.
-// Callers serializing a histogram (e.g. across the cluster wire) use it to
-// validate the bucket slice length before LoadHistogram.
-func NumBuckets() int { return numBuckets }
-
 // Buckets returns a copy of the histogram's bucket counts in the fixed layout.
 // It is the serializable half of the wire bridge; LoadHistogram is its inverse.
 // The copy is independent, so the caller may retain or mutate it freely.
@@ -242,7 +237,6 @@ func (h *Histogram) Quantile(q float64) float64 {
 		q = 1
 	}
 	// Nearest-rank: the rank-th smallest sample, rank = ceil(q*n), 1-based.
-	// Matches the Collector's percentile() convention for consistency.
 	rank := int64(math.Ceil(q * float64(h.count)))
 	if rank < 1 {
 		rank = 1

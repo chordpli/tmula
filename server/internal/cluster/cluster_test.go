@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/chordpli/tmula/server/internal/cluster/clusterpb"
 	"github.com/chordpli/tmula/server/internal/domain"
 	"github.com/chordpli/tmula/server/internal/load"
+	"github.com/chordpli/tmula/server/internal/obs"
 )
 
 // linearSpec builds a two-node linear scenario (n1 -> n2) where both nodes call
@@ -122,6 +124,28 @@ func TestDistributeAggregatesAcrossWorkers(t *testing.T) {
 	}
 }
 
+// TestWorkersTellOfRedirects: the target had to answer them, wherever they came from.
+func TestWorkersTellOfRedirects(t *testing.T) {
+	t.Parallel()
+	sut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/old" {
+			http.Redirect(w, r, "/new", http.StatusFound)
+		}
+	}))
+	t.Cleanup(sut.Close)
+	coord, err := NewCoordinator(startWorker(t, WithAdapter(load.NewRESTAdapter(5*time.Second))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := linearSpec(sut.URL)
+	spec.Graph.Nodes, spec.Graph.Edges = spec.Graph.Nodes[:1], nil
+	spec.Templates["t1"] = domain.APITemplate{ID: "t1", Protocol: domain.ProtocolREST, Method: http.MethodGet, Path: "/old"}
+	_, steps, err := coord.Distribute(context.Background(), spec, 1)
+	if err != nil || len(steps) != 1 || steps[0].More != 1 || steps[0].StatusCode != http.StatusOK {
+		t.Errorf("%v, %+v", err, steps)
+	}
+}
+
 // TestDistributeSingleWorker covers the degenerate one-worker fan-out: all users
 // land on a single shard and still aggregate correctly.
 func TestDistributeSingleWorker(t *testing.T) {
@@ -179,11 +203,11 @@ func TestDistributeSummaryAcrossWorkers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	summary, err := coord.DistributeSummary(ctx, linearSpec(sut.URL), users)
-	if err != nil {
+	counted := obs.NewCollector()
+	if err := coord.DistributeSummary(ctx, linearSpec(sut.URL), users, counted); err != nil {
 		t.Fatalf("distribute summary: %v", err)
 	}
-	stats := summary.Stats()
+	stats := counted.Snapshot()
 	if want := users * nodes; stats.Total != want {
 		t.Fatalf("merged Total = %d, want %d", stats.Total, want)
 	}
@@ -235,6 +259,40 @@ func TestWorkerEnforcesAllowlist(t *testing.T) {
 	}
 }
 
+// outOfPorts is a machine that cannot open another connection.
+type outOfPorts struct{}
+
+func (outOfPorts) Protocol() domain.Protocol { return domain.ProtocolREST }
+
+func (outOfPorts) Send(context.Context, load.RenderedRequest) (load.Response, error) {
+	return load.Response{}, load.ErrNotSent
+}
+
+// What a worker could not send says something about the worker, not about the target.
+func TestRequestsAWorkerCannotSendAreNotErrors(t *testing.T) {
+	t.Parallel()
+	coord, err := NewCoordinator(startWorker(t, WithAdapter(outOfPorts{})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	counted := obs.NewCollector()
+	if err := coord.DistributeSummary(ctx, linearSpec("http://127.0.0.1:1"), 5, counted); err != nil {
+		t.Fatal(err)
+	}
+	streamed, _, err := coord.Distribute(ctx, linearSpec("http://127.0.0.1:1"), 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for how, st := range map[string]obs.Stats{"added up": counted.Snapshot(), "one by one": streamed} {
+		if st.Total != 0 || st.Errors != 0 || st.NotSent == 0 {
+			t.Errorf("%s: got %+v, want nothing but requests that were not sent", how, st)
+		}
+	}
+}
+
 // TestWorkerPing covers the health RPC over bufconn.
 func TestWorkerPing(t *testing.T) {
 	t.Parallel()
@@ -254,6 +312,39 @@ func TestWorkerPing(t *testing.T) {
 	}
 	if reply.GetWorkerId() != "worker-42" {
 		t.Fatalf("ping workerId = %q, want %q", reply.GetWorkerId(), "worker-42")
+	}
+}
+
+// The limits are those of the whole run. Three workers with the same limit would send three
+// times what the user has allowed.
+func TestTheWorkersShareTheLimits(t *testing.T) {
+	for _, c := range []struct {
+		whole domain.RateCap
+		n     int
+		want  []domain.RateCap
+	}{
+		{domain.RateCap{MaxRPS: 100, MaxConcurrency: 50}, 1, []domain.RateCap{{MaxRPS: 100, MaxConcurrency: 50}}},
+		{domain.RateCap{MaxRPS: 100, MaxConcurrency: 50}, 3, []domain.RateCap{{MaxRPS: 34, MaxConcurrency: 17}, {MaxRPS: 33, MaxConcurrency: 17}, {MaxRPS: 33, MaxConcurrency: 16}}},
+		// Nobody can be sent to work with a limit of nothing.
+		{domain.RateCap{MaxRPS: 1, MaxConcurrency: 2}, 3, []domain.RateCap{{MaxRPS: 1, MaxConcurrency: 1}, {MaxRPS: 1, MaxConcurrency: 1}, {MaxRPS: 1, MaxConcurrency: 1}}},
+	} {
+		spec := linearSpec("http://127.0.0.1:1")
+		spec.RateCap = c.whole
+		shares, err := encodeShares(spec, c.n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []domain.RateCap
+		for _, share := range shares {
+			one, err := decodeSpec(share)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, one.RateCap)
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%+v for %d workers: %+v, want %+v", c.whole, c.n, got, c.want)
+		}
 	}
 }
 
@@ -353,7 +444,7 @@ func TestDistributeSummaryCancelsSiblingsOnError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if _, err := coord.DistributeSummary(ctx, linearSpec("http://sut.invalid"), 4); err == nil {
+	if err := coord.DistributeSummary(ctx, linearSpec("http://sut.invalid"), 4, obs.NewCollector()); err == nil {
 		t.Fatal("expected an error from the failing shard")
 	}
 	select {

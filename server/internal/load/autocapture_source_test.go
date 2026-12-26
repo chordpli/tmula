@@ -7,9 +7,8 @@ import (
 	"testing"
 )
 
-// TestDetectCredentialSourceLabelsOrigin pins the machine-readable source label the
-// auto-capture log and the preflight endpoint both read: a body token reports its JSON
-// key, a cookie token reports the Set-Cookie name.
+// TestDetectCredentialSourceLabelsOrigin: the log says where a token was found. A token of
+// the body reports its JSON key, one of a cookie the name of the cookie.
 func TestDetectCredentialSourceLabelsOrigin(t *testing.T) {
 	tok, _, src := DetectCredentialSource([]byte(`{"access_token":"eyJreal","user":"alice"}`), nil)
 	if tok != "eyJreal" {
@@ -37,13 +36,14 @@ func TestDetectCredentialSourceLabelsOrigin(t *testing.T) {
 
 // TestLogAutoCaptureSourceNamesSourceNotValue proves the auto-capture log names WHERE
 // the token came from and NEVER the token value, for both the body-key and cookie cases,
-// and that the cookie line carries the Cookie-header replay hint.
+// and that the cookie line says that nobody has to do anything with it.
 func TestLogAutoCaptureSourceNamesSourceNotValue(t *testing.T) {
 	restore := slog.Default()
 	defer slog.SetDefault(restore)
 
 	logOf := func(source string) string {
 		var buf bytes.Buffer
+		loggedSources.Clear() // every source is logged once only
 		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
 		LogAutoCaptureSource(source)
 		return buf.String()
@@ -55,13 +55,13 @@ func TestLogAutoCaptureSourceNamesSourceNotValue(t *testing.T) {
 		t.Errorf("body log should name the body key, got %q", body)
 	}
 
-	// Cookie: the message names the cookie AND how to replay it as a Cookie header.
+	// Cookie: the message names the cookie, and the visit sends it back by itself.
 	cookie := logOf("cookie:session")
 	if !strings.Contains(cookie, `Set-Cookie`) || !strings.Contains(cookie, "session") {
 		t.Errorf("cookie log should name the Set-Cookie source, got %q", cookie)
 	}
-	if !strings.Contains(cookie, "Cookie: session={{.token}}") {
-		t.Errorf("cookie log should carry the replay hint, got %q", cookie)
+	if !strings.Contains(cookie, "goes along as a cookie") {
+		t.Errorf("cookie log should say what becomes of it, got %q", cookie)
 	}
 
 	// The value must never be logged: the source label is a name, not the token.

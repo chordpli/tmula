@@ -1,26 +1,26 @@
-# Compact tmula scenario — a concert-ticket purchase. Drive it with the CLI:
+# Buying a concert ticket. Start the box office in another terminal, then run this:
 #
-#   ( cd server && go run ./examples/ticketing-api )  # another terminal (listens on :9100)
-#   tmula run examples/ticketing/scenario.yaml --users 80
+#   make ticketing
+#   tmula run examples/ticketing/scenario.yaml
 #
-# `flow` steps run in order; consecutive steps are linked automatically and a
-# step's `dependsOn` marks that edge as a required (never-skipped) dependency.
-# For the full branching journey (events → detail → seats → hold → pay, with
-# exit drop-offs at every stage), use ticketing/graph.json + ticketing/templates.json
-# directly via the REST API or the web UI ("Concert tickets" preset).
-target: http://127.0.0.1:9100
-allow: [127.0.0.1]
+# docs/guide.en.md explains every key ("Scenario files").
+target: http://localhost:9100
 flow:
   - id: events
     request: GET /events
+    extract: { eventId: events.0 }
   - id: event
-    request: GET /events/e7
+    request: GET /events/{{.eventId}}
   - id: seats
     request: GET /seats
+    extract: { seat: available.0 }
+    weight: 0.7 # 7 in 10 visitors want a seat, the others only look
   - id: hold
     request: POST /hold
-    body: '{"eventId":"e7","seat":"A12"}'
+    body: { eventId: "{{.eventId}}", seat: "{{.seat}}" }
+    extract: { holdId: hold }
   - id: pay
     request: POST /pay
-    body: '{"total":120}'
-    dependsOn: hold
+    body: { hold: "{{.holdId}}", total: 120 }
+probe:
+  peakRps: 100

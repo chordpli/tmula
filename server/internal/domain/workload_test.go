@@ -1,7 +1,6 @@
 package domain
 
 import (
-	"math"
 	"testing"
 )
 
@@ -91,37 +90,5 @@ func TestThinkTimeValidate(t *testing.T) {
 	}
 	if err := (ThinkTime{MinMs: -1}).Validate(); err == nil {
 		t.Error("negative think time should fail")
-	}
-}
-
-func TestLittlesLaw(t *testing.T) {
-	// 1,000,000 users / hour, 60s session -> ~16,667 concurrent.
-	rate := ArrivalRateForTotal(1_000_000, 3600)
-	if math.Abs(rate-277.78) > 0.1 {
-		t.Errorf("arrival rate = %.2f/s, want ~277.78", rate)
-	}
-	conc := EstimatedConcurrency(rate, 60)
-	if math.Abs(conc-16_666.7) > 1 {
-		t.Errorf("concurrency = %.0f, want ~16,667", conc)
-	}
-	if got := WorkersNeeded(16_667, 2000); got != 9 {
-		t.Errorf("workers = %d, want 9", got)
-	}
-	if WorkersNeeded(100, 0) != 0 {
-		t.Error("unknown per-worker cap should yield 0")
-	}
-}
-
-func TestPlanCapacity(t *testing.T) {
-	p := PlanCapacity(1_000_000, 3600, 60, 2000)
-	if p.PeakConcurrency < 16_000 || p.PeakConcurrency > 17_000 {
-		t.Errorf("peak concurrency = %d, want ~16,667", p.PeakConcurrency)
-	}
-	if p.WorkersNeeded != 9 {
-		t.Errorf("workers = %d, want 9", p.WorkersNeeded)
-	}
-	// A small target needs a single worker.
-	if s := PlanCapacity(6000, 60, 30, 2000); s.WorkersNeeded != 2 {
-		t.Errorf("small plan workers = %d, want 2 (3000 concurrent / 2000)", s.WorkersNeeded)
 	}
 }

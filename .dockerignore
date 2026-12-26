@@ -1,19 +1,11 @@
-# Keep the build context small and reproducible — the image rebuilds the UI and
-# binaries from source, so committed artifacts and local junk are excluded.
+# What the image does not need.
 .git
 .github
 .claude
 .codex
 .omc
-.shots
 context
 bin
 docs
-# The web build is regenerated inside the image; never ship local node_modules/dist.
-web/node_modules
-web/dist
-# Stale embedded assets from a local `make embed`; the image embeds a fresh build.
-server/internal/web/static/assets
-# Docs and editor cruft — not needed to build.
-**/*.log
-.DS_Store
+web
+**/.DS_Store

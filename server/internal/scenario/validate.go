@@ -1,3 +1,6 @@
+// Package scenario checks behavior graphs before anybody walks them: weights that are
+// probabilities, and required steps that don't wait for each other in a circle, so that
+// no walk ever skips one.
 package scenario
 
 import (

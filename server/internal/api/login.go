@@ -5,14 +5,17 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/chordpli/tmula/server/internal/auth"
 	"github.com/chordpli/tmula/server/internal/domain"
 	"github.com/chordpli/tmula/server/internal/engine"
 	"github.com/chordpli/tmula/server/internal/load"
+	"github.com/chordpli/tmula/server/internal/runspec"
 	"github.com/chordpli/tmula/server/internal/safety"
 )
 
@@ -45,19 +48,16 @@ type loginAuth struct {
 // spec's login flow into a token transport and wrapping it in a LoginProvider. It
 // returns (nil, nil) for any non-login pool, so callers can branch on it. The
 // login runner is guarded by the run's safety policy so the login endpoint obeys
-// the same allowlist and rate cap as the simulated traffic. liveRefresh selects
-// whether the provider mints live (the run path) — it is always true here; the
-// refresh-FREE reproduce variant builds its own provider without wiring a refresh
-// onto the user (see reproduce.go).
-func (s *Server) loginAuthFor(spec RunSpec, guard *safety.Guard) (*loginAuth, error) {
+// the same allowlist and rate cap as the simulated traffic.
+func (s *Server) loginAuthFor(rs *runState, spec RunSpec) (*loginAuth, error) {
 	if spec.CredentialPool == nil || spec.CredentialPool.Strategy != domain.CredLogin {
 		return nil, nil
 	}
-	flow, runner, err := s.compileLoginFlow(spec, guard)
+	flow, err := compileLoginFlow(spec)
 	if err != nil {
 		return nil, err
 	}
-	tokenFunc, err := NewLoginTokenFunc(runner, flow, spec.Seed)
+	tokenFunc, err := NewLoginTokenFunc(s.signInRunner(spec, flow.Templates, rs.guard), flow, spec.Seed)
 	if err != nil {
 		return nil, fmt.Errorf("api: compile login flow: %w", err)
 	}
@@ -70,42 +70,60 @@ func (s *Server) loginAuthFor(spec RunSpec, guard *safety.Guard) (*loginAuth, er
 	// so it obeys the same allowlist and rate cap.
 	var refreshFunc auth.RefreshTokenFunc
 	if refreshTmpl, ok := refreshTemplateFor(flow); ok {
-		refreshRunner := load.NewRunner(s.adapter, spec.TargetEnv.BaseURL, map[domain.ID]domain.APITemplate{refreshTmpl.ID: refreshTmpl}, load.WithGuard(guard))
+		refreshRunner := s.signInRunner(spec, map[domain.ID]domain.APITemplate{refreshTmpl.ID: refreshTmpl}, rs.guard)
 		refreshFunc = NewRefreshTokenFunc(refreshRunner, refreshTmpl, spec.Seed)
 	}
-	return newLoginAuthFromToken(tokenFunc, refreshFunc, spec.CredentialPool.EffectiveLoginScope() == domain.LoginShared, spec.TargetEnv.RateCap.MaxConcurrency)
+	return newLoginAuthFromToken(rs.saysWhatIsShared(spec, tokenFunc), refreshFunc, spec.CredentialPool.EffectiveLoginScope() == domain.LoginShared, spec.TargetEnv.RateCap.MaxConcurrency)
 }
 
-// compileLoginFlow compiles a CredLogin spec's login authoring block into the runnable
-// LoginFlow plus a guarded runner, the shared front half of loginAuthFor. It is factored
-// out so the preflight endpoint can run the login flow ONCE (and detect the token source)
-// through the exact same compiled flow and safety guard the run path uses — a preflight
-// must never escape the target allowlist. It returns an error for a login pool that
-// carries no login flow (a wiring bug Validate normally catches).
-func (s *Server) compileLoginFlow(spec RunSpec, guard *safety.Guard) (LoginFlow, *load.Runner, error) {
+// signInRunner sends what it takes to sign in or up, and to clean up afterwards. It
+// obeys the same rules as the journey, so none of it can escape the allowlist or the
+// cap. Who wants to see its requests uses load.Runner.SigningIn.
+func (s *Server) signInRunner(spec RunSpec, templates map[domain.ID]domain.APITemplate, guard *safety.Guard, extra ...load.RunnerOption) *load.Runner {
+	opts := append(extra, load.WithGuard(guard), load.WithSkipTLSVerify(spec.TargetEnv.SkipTLSVerify))
+	if spec.Probe != nil {
+		opts = append(opts, load.WithPatience(time.Duration(spec.Probe.PatienceSeconds)*time.Second))
+	}
+	return load.NewRunner(s.adapter, spec.TargetEnv.BaseURL, templates, opts...)
+}
+
+// signInSteps renames the steps of a login or a sign-up; see runspec.SignInID.
+func signInSteps(g domain.ScenarioGraph, start domain.ID) (domain.ScenarioGraph, domain.ID) {
+	g.Nodes, g.Edges = slices.Clone(g.Nodes), slices.Clone(g.Edges)
+	for i := range g.Nodes {
+		g.Nodes[i].ID = runspec.SignInID(g.Nodes[i].ID)
+	}
+	for i := range g.Edges {
+		g.Edges[i].From, g.Edges[i].To = runspec.SignInID(g.Edges[i].From), runspec.SignInID(g.Edges[i].To)
+	}
+	return g, runspec.SignInID(start)
+}
+
+// compileLoginFlow turns the login a spec describes into one that can be walked.
+func compileLoginFlow(spec RunSpec) (LoginFlow, error) {
 	if spec.LoginFlow == nil {
 		// Validate already rejects this, but guard against a programming error
 		// reaching the runtime with no flow to mint from.
-		return LoginFlow{}, nil, fmt.Errorf("api: login run has no login flow to mint tokens from")
+		return LoginFlow{}, fmt.Errorf("api: login run has no login flow to mint tokens from")
 	}
-	flow := LoginFlow{
-		Graph: spec.LoginFlow.Graph,
+	graph, start := signInSteps(spec.LoginFlow.Graph, spec.LoginFlow.Start)
+	return LoginFlow{
+		Graph: graph,
 		// Form-urlencoded login bodies get their bare credential-row placeholders
 		// ({{.username}}/{{.password}} and aliases) piped through urlquery, so a
 		// password carrying &, =, + or a space survives the form decode byte-exact.
 		// Same convention as the refresh body (urlqueryRefreshToken); JSON bodies
 		// are untouched (raw substitution is correct there).
 		Templates:  urlqueryFormLoginTemplates(spec.LoginFlow.Templates),
-		Start:      spec.LoginFlow.Start,
+		Start:      start,
 		MaxSteps:   spec.LoginFlow.MaxSteps,
 		TokenVar:   spec.LoginFlow.TokenVar,
 		SubjectVar: spec.LoginFlow.SubjectVar,
+		Shared:     spec.CredentialPool.EffectiveLoginScope() == domain.LoginShared,
 		// P8 multi-user login: the pool's Entries are login-INPUT rows (username +
 		// password), threaded into the token func so virtual user i logs in as row
-		// i%N. They reach BOTH the run path and the reproduce path through this single
-		// builder, so reproduce of VU i re-logs-in as the same account deterministically
-		// (i%N is a pure function of the index). Empty entries is the single-identity
-		// login — unchanged. The CLI resolves a login Source into these Entries at
+		// i%N, a pure function of the index: a visit that is walked again signs in as the
+		// same account. Empty entries is the single-identity login. The CLI resolves a login Source into these Entries at
 		// expand time (like the pool strategy), so a login pool only ever arrives here
 		// with inline entries, never an unresolved Source.
 		Entries: spec.CredentialPool.Entries,
@@ -113,13 +131,7 @@ func (s *Server) compileLoginFlow(spec RunSpec, guard *safety.Guard) (LoginFlow,
 		// threaded down so refreshTemplateFor can short-circuit the auto-derive gate.
 		RefreshRequest: spec.LoginFlow.RefreshRequest,
 		RefreshBody:    spec.LoginFlow.RefreshBody,
-	}
-	// A dedicated runner for the login flow: same adapter and base URL as the run,
-	// guarded so the login endpoint is allowlist-checked and rate-capped. It carries
-	// no result/event sink, so RunOnce (which the transport drives) stays findings-
-	// isolated even if those were set.
-	runner := load.NewRunner(s.adapter, spec.TargetEnv.BaseURL, flow.Templates, load.WithGuard(guard))
-	return flow, runner, nil
+	}, nil
 }
 
 // loginMaxPrewarmConcurrency caps the per-user login prewarm burst regardless of
@@ -155,6 +167,15 @@ func (l *loginAuth) cacheKey(userIndex int) int {
 		return 0
 	}
 	return userIndex
+}
+
+// arrive signs a visitor in who has just come. Each one does it for themselves, also
+// when the same visit was played before; only the shared scope has one login for all.
+func (l *loginAuth) arrive(ctx context.Context, userIndex int) (load.CredentialHolder, load.RefreshFunc, error) {
+	if !l.shared {
+		l.provider.Forget(l.cacheKey(userIndex))
+	}
+	return l.seed(ctx, userIndex)
 }
 
 // seed mints (or serves the cached) credential for userIndex and returns a live
@@ -332,7 +353,7 @@ var loginRowPlaceholderRE = regexp.MustCompile(`\{\{\s*\.(username|password|subj
 func urlqueryFormLoginTemplates(templates map[domain.ID]domain.APITemplate) map[domain.ID]domain.APITemplate {
 	out := make(map[domain.ID]domain.APITemplate, len(templates))
 	for id, tmpl := range templates {
-		if isFormURLEncoded(tmpl.Headers) && tmpl.PayloadTemplate != "" {
+		if sendsForm(tmpl) {
 			tmpl.PayloadTemplate = loginRowPlaceholderRE.ReplaceAllString(tmpl.PayloadTemplate, "{{.$1 | urlquery}}")
 		}
 		out[id] = tmpl
@@ -365,7 +386,7 @@ func deriveRefreshTemplate(flow LoginFlow) (domain.APITemplate, bool) {
 	}
 	// GATE: only an x-www-form-urlencoded body carrying grant_type is an OAuth2 grant
 	// we can rewrite into a refresh grant.
-	if !isFormURLEncoded(tokenTmpl.Headers) {
+	if !sendsForm(tokenTmpl) {
 		return domain.APITemplate{}, false
 	}
 	form, err := url.ParseQuery(tokenTmpl.PayloadTemplate)
@@ -422,16 +443,9 @@ func loginTokenTemplate(flow LoginFlow) (domain.APITemplate, bool) {
 	return found, ok
 }
 
-// isFormURLEncoded reports whether the template's Content-Type header marks an
-// application/x-www-form-urlencoded body (case-insensitive on header name and value,
-// tolerating a charset parameter).
-func isFormURLEncoded(headers map[string]string) bool {
-	for k, v := range headers {
-		if strings.EqualFold(k, "Content-Type") {
-			return strings.Contains(strings.ToLower(v), "application/x-www-form-urlencoded")
-		}
-	}
-	return false
+func sendsForm(t domain.APITemplate) bool {
+	kind := domain.ContentType(t.Headers, t.PayloadTemplate)
+	return t.PayloadTemplate != "" && strings.Contains(strings.ToLower(kind), "application/x-www-form-urlencoded")
 }
 
 // refreshGrantDrop is the set of form fields a refresh grant must not carry: the

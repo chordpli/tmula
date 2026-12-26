@@ -3,6 +3,7 @@ package demo
 import (
 	"bytes"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/chordpli/tmula/server/internal/importer"
@@ -22,21 +23,37 @@ func TestAccessLogStaysInSyncWithExamples(t *testing.T) {
 	}
 }
 
-// TestAccessLogIsLearnable: the embedded log must always yield a usable
-// behavior graph — it is the input `tmula demo` learns from, so a log edit
-// that breaks the learner must fail here, not at demo time.
+// TestAccessLogIsLearnable: the demo can only find what the learner gets out of this
+// log: the six things people do in the shop, the rush that load is measured by, and
+// the broken product among many others.
 func TestAccessLogIsLearnable(t *testing.T) {
 	sc, stats, err := importer.FromAccessLog(AccessLog)
 	if err != nil {
 		t.Fatalf("FromAccessLog(embedded): %v", err)
 	}
-	if stats.Requests == 0 || stats.Sessions == 0 {
-		t.Errorf("stats = %+v, want usable requests and sessions", stats)
+	var steps []string
+	var products map[string]int
+	for _, n := range sc.Graph.Nodes {
+		if n.APITemplateID == "" {
+			continue
+		}
+		steps = append(steps, n.Label)
+		if n.Label == "GET /product/{id}" {
+			products = sc.Templates[n.APITemplateID].Seen
+		}
 	}
-	if sc.Graph == nil || len(sc.Graph.Nodes) == 0 {
-		t.Fatal("learned scenario has no graph")
+	slices.Sort(steps)
+	want := []string{"GET /browse", "GET /category", "GET /product/{id}", "GET /search", "POST /cart", "POST /checkout"}
+	if !slices.Equal(steps, want) {
+		t.Errorf("steps = %q, want %q and nothing the robots asked for", steps, want)
 	}
-	if sc.Open == nil {
-		t.Error("learned scenario has no open-workload suggestion")
+	if products["/product/"+BrokenProduct] == 0 || len(products) < 30 {
+		t.Errorf("%d products, the broken one %d times; want at least 30 and it among them", len(products), products["/product/"+BrokenProduct])
+	}
+	if sc.Probe == nil || sc.Probe.BusiestRPS < 5 || sc.Probe.BusiestRPS > 8 {
+		t.Errorf("probe = %+v, want a busiest minute of 5 to 8 requests/s", sc.Probe)
+	}
+	if stats.Sessions < 350 || stats.Sessions > 450 || stats.Bots == 0 || stats.Checks == 0 || stats.Assets == 0 {
+		t.Errorf("stats = %+v, want about 400 visits, and bots, health checks and assets left out", stats)
 	}
 }

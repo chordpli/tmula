@@ -42,19 +42,15 @@ func (s SignupStep) Validate() error {
 	return nil
 }
 
-// SignupCapture maps a signup flow's captured variables onto the minted
-// credential: Token (the secret bearer token) and Subject (the non-sensitive
-// principal id, optional but recommended so teardown and evidence can name the
-// account). Both are optional: an empty Token means "auto-detect" — the runner
-// resolves the token from the signup response (see load.DetectCredential) instead
-// of an explicitly named capture.
+// SignupCapture says which of the values that the steps extract make up the login: Token,
+// which is a secret, and Subject, the name of the account, which is not.
 type SignupCapture struct {
 	// Token names the captured variable that becomes the credential's secret.
 	// Optional: empty means auto-detect the token from the signup response.
 	Token string `json:"token"`
-	// Subject names the captured variable that becomes the non-sensitive subject.
-	// Optional; when set it is also threaded into teardown as {{.subject}} so the
-	// teardown journey can delete the exact account that was provisioned.
+	// Subject names the captured variable that says what the account is called. Whoever
+	// uses {{.subject}} has to say so, see runspec: it is never guessed, because accounts
+	// are deleted by it.
 	Subject string `json:"subject,omitempty"`
 }
 
@@ -76,11 +72,10 @@ type SignupFlow struct {
 	Start ID `json:"start,omitempty"`
 	// Capture names which captured variables become the credential's token/subject.
 	Capture SignupCapture `json:"capture"`
-	// Teardown is the optional deprovision journey, run once per provisioned
-	// identity after the load finishes. Each step's {{.subject}} is the captured
-	// subject of the account being torn down, so a "DELETE /accounts/{{.subject}}"
-	// removes the exact account. Empty means no teardown — a gating-unsafe pool the
-	// run path rejects unless --keep-accounts is set.
+	// Teardown deletes the account of a visitor again, once the run is over: with
+	// {{.subject}}, what Capture.Subject names, or with {{.visitor}}, if the account goes by
+	// that. Only what the run has made is deleted. Without it a run is refused, unless it
+	// is to keep the accounts.
 	Teardown []SignupStep `json:"teardown,omitempty"`
 	// TeardownStart overrides the teardown journey's entry node (defaults to the
 	// first teardown step).

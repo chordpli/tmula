@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -9,7 +10,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/chordpli/tmula/server/internal/auth"
 	"github.com/chordpli/tmula/server/internal/cluster"
@@ -17,120 +20,133 @@ import (
 	"github.com/chordpli/tmula/server/internal/load"
 	"github.com/chordpli/tmula/server/internal/metrics"
 	"github.com/chordpli/tmula/server/internal/obs"
+	"github.com/chordpli/tmula/server/internal/safety"
+	"github.com/chordpli/tmula/server/internal/verdict"
 	"github.com/chordpli/tmula/server/internal/workload"
 )
 
+// execute plays a run and records how it ended.
 func (s *Server) execute(ctx context.Context, rs *runState, spec RunSpec) {
 	defer close(rs.done)
+	watching, endWatch := context.WithCancel(ctx)
+	defer endWatch()
+	go rs.stalls.run(watching)
 
-	// Bootstrap-signup runs provision real accounts up front; defer their teardown
-	// for the whole run so the accounts are deprovisioned no matter how execute
-	// returns (normal finish, error, or a killed/timed-out run). runTeardown runs on
-	// a FRESH context — never the run context, which may already be cancelled here —
-	// so a killed run still deprovisions, and it is a no-op for a keep-accounts run
-	// or a non-bootstrap run. The provider is built once and shared with the run
-	// paths through rs so prewarm, the live auth, and teardown all act on the SAME
-	// cached identities.
-	if boot, err := s.bootstrapAuthFor(spec, rs.guard); err != nil {
-		s.finalizeRun(ctx, rs, spec, err)
-		return
-	} else if boot != nil {
-		rs.bootstrap = boot
-		defer boot.runTeardown(rs.exec.ID, spec.PoolSize())
+	err := s.play(ctx, rs, spec)
+	cut, end := ctx.Err() != nil, s.now() // what comes now is no part of the load any more
+	// The accounts that the run has made for itself go first: whoever waits for it to
+	// finish may end the program right after.
+	rs.bootstrap.runTeardown(rs)
+	rs.live.enter(phaseDone, 0)
+	s.fetchServerMetrics(rs, spec, end)
+	s.finalizeRun(rs, spec, cut, err)
+}
+
+// play sends the traffic of a run.
+func (s *Server) play(ctx context.Context, rs *runState, spec RunSpec) error {
+	// The provider is built once and shared through rs, so prewarm, the live auth and
+	// the teardown all act on the same cached identities.
+	boot, err := s.bootstrapAuthFor(rs, spec)
+	if err != nil {
+		return err
+	}
+	rs.bootstrap = boot
+	if err := boot.tryOut(ctx); err != nil {
+		return err
 	}
 
-	// Open model: the scheduler generates sessions over time and returns the
-	// aggregate directly.
-	if spec.IsOpen() {
-		stats, findings, err := s.executeOpen(ctx, rs, spec)
-		if err == nil {
-			rs.mu.Lock()
-			rs.finalStats = &stats
-			rs.findings = findings
-			rs.mu.Unlock()
-		}
-		s.finalizeRun(ctx, rs, spec, err)
-		return
+	switch {
+	case spec.Probe != nil:
+		// One visitor, then a crowd, then the failed visits again.
+		return s.executeProbe(ctx, rs, spec)
+	case spec.IsOpen():
+		rs.live.enter(string(verdict.Crowd), plannedLength(spec))
+		return s.executeOpen(ctx, rs, spec)
 	}
+	// A fixed number of users, here or on the workers.
+	rs.live.enter(string(verdict.Crowd), 0)
+	switch {
+	case len(spec.Workers) == 0:
+		return s.executeLocal(ctx, rs, spec)
+	case spec.AggregateWorkers:
+		return s.executeDistributedSummary(ctx, rs, spec)
+	}
+	return s.executeDistributed(ctx, rs, spec)
+}
 
-	// Worker-aggregated distributed run: each worker summarizes its shard and the
-	// master merges those into run-wide stats + findings directly (no per-request
-	// stream), the same shape the open path returns.
-	if len(spec.Workers) > 0 && spec.AggregateWorkers {
-		stats, findings, err := s.executeDistributedSummary(ctx, rs, spec)
-		if err == nil {
-			rs.mu.Lock()
-			rs.finalStats = &stats
-			rs.findings = findings
-			rs.mu.Unlock()
-		}
-		s.finalizeRun(ctx, rs, spec, err)
-		return
-	}
+// maxJudgedRequests bounds the runs that get a verdict without having asked for a
+// probe. Beyond it the analysis would take longer than people wait for a report.
+const maxJudgedRequests = 2_000_000
 
-	// Closed model (local or distributed): feed the collector + aggregator, then
-	// classify.
-	agg := obs.NewAggregator()
-	var err error
-	if len(spec.Workers) > 0 {
-		err = s.executeDistributed(ctx, rs, spec, agg)
-	} else {
-		err = s.executeLocal(ctx, rs, spec, agg)
+// judge works out the answer of a run without phases. It can say what broke and at what
+// load; whether load or a bug did it stays open, because nobody tried the journey alone.
+// It is nil when there is nothing to judge or too much. A canceled ctx means the run was
+// stopped before its end.
+func (rs *runState) judge(ctx context.Context, spec RunSpec, agg *obs.Aggregator, turnedAway int) *verdict.Analysis {
+	seen := agg.Observations()
+	if len(seen) == 0 || len(seen) > maxJudgedRequests {
+		return nil
 	}
-	// The spec's optional findings block tunes the thresholds; a run without
-	// one classifies with the package defaults, exactly as before.
-	findings := agg.Classify(rs.exec.ID, spec.Findings.ClassifyConfig())
-	rs.mu.Lock()
-	rs.findings = findings
-	rs.mu.Unlock()
-	s.finalizeRun(ctx, rs, spec, err)
+	in := verdictInput(spec, spec.CallsPerVisit(), seen)
+	in.CutShort = ctx.Err() != nil
+	in.TurnedAway = turnedAway
+	in.Stalls = rs.stalls.seen()
+	a := verdict.Analyze(in)
+	return &a
+}
+
+// plannedLength is how long a run without phases is going to send traffic, 0 when
+// it lasts as long as its users take.
+func plannedLength(spec RunSpec) time.Duration {
+	if !spec.IsOpen() {
+		return 0
+	}
+	return time.Duration(spec.Workload.DurationSeconds) * time.Second
 }
 
 // finalizeRun stamps the end time and final status of a run, then persists the
 // finished run to the store so its report survives eviction from the in-memory
-// cache and a process restart.
-func (s *Server) finalizeRun(ctx context.Context, rs *runState, spec RunSpec, err error) {
+// cache and a process restart. cut says that the run was stopped before its end.
+func (s *Server) finalizeRun(rs *runState, spec RunSpec, cut bool, err error) {
 	end := s.now()
 	rs.mu.Lock()
-	rs.exec.EndedAt = &end
-	switch {
-	case rs.exec.Status == domain.RunKilled:
-		// already marked by killRun
-	case ctx.Err() != nil:
-		rs.exec.Status = domain.RunKilled
-	case err != nil:
-		rs.exec.Status = domain.RunFailed
-		rs.exec.KillReason = err.Error()
-	default:
-		rs.exec.Status = domain.RunCompleted
-	}
+	exec := rs.exec
 	rs.mu.Unlock()
-
-	// Server-side metric correlation happens here, after the end time is
-	// stamped, so the fetch window covers exactly the run. It must complete
-	// before persistRun only in the trivial sense of ordering — the series are
-	// live-report extras and are not persisted.
-	s.fetchServerMetrics(rs, spec)
-
-	// Persist outside rs.mu: report()/stats() take rs.mu themselves, so reading
-	// them here while holding the lock would deadlock.
-	s.persistRun(rs, spec)
+	exec.EndedAt = &end
+	switch {
+	case exec.Status == domain.RunKilled:
+		// already marked by killRun
+	case cut:
+		exec.Status = domain.RunKilled
+	case err != nil:
+		exec.Status = domain.RunFailed
+		exec.KillReason, exec.KillText = err.Error(), domain.InWords(err)
+	default:
+		exec.Status = domain.RunCompleted
+	}
+	s.persistRun(rs, spec, exec)
+	// This comes last: whoever waits for it reads the report next, or ends the program.
+	rs.mu.Lock()
+	rs.exec = exec
+	rs.mu.Unlock()
 }
 
-// fetchServerMetrics pulls the run's opted-in Prometheus queries over the
-// run's window and attaches them to the live run state. It is observability
-// only and strictly fail-soft: any problem (host not allowlisted, Prometheus
-// down, a bad query) becomes the report's MetricsError, never a run failure.
-// It uses its own context: the run's context is often already canceled here
-// (a kill or timeout), and a killed run is exactly when the operator wants the
-// server-side picture.
-func (s *Server) fetchServerMetrics(rs *runState, spec RunSpec) {
+// fetchServerMetrics asks Prometheus what the scenario wants to know of the time between
+// the start of the run and end, when the load was over. The answer is only shown, not kept
+// with the result, and what goes wrong is told beside it: the run stands all the same.
+//
+// It has a context and a guard of its own, because those of the run are closed for good
+// once somebody has stopped it. Most likely that is when they want to see what the server
+// went through. The allowlist is the same.
+func (s *Server) fetchServerMetrics(rs *runState, spec RunSpec, end time.Time) {
 	if spec.Metrics == nil {
 		return
 	}
-	// The engine reaches out only to hosts the run was allowed to touch; the
-	// metrics fetch obeys the same allowlist as the simulated traffic.
-	if err := rs.guard.AllowHost(spec.Metrics.PrometheusURL); err != nil {
+	guard, err := safety.NewGuardForEnv(spec.TargetEnv, nil, false)
+	if err == nil {
+		err = guard.AllowHost(spec.Metrics.PrometheusURL)
+	}
+	if err != nil {
 		rs.mu.Lock()
 		rs.metricsErr = err.Error()
 		rs.mu.Unlock()
@@ -139,10 +155,6 @@ func (s *Server) fetchServerMetrics(rs *runState, spec RunSpec) {
 
 	rs.mu.Lock()
 	start := rs.exec.StartedAt
-	end := s.now()
-	if rs.exec.EndedAt != nil {
-		end = *rs.exec.EndedAt
-	}
 	rs.mu.Unlock()
 
 	// 15s caps how long a slow Prometheus can hold up finalize (and with it a
@@ -160,184 +172,155 @@ func (s *Server) fetchServerMetrics(rs *runState, spec RunSpec) {
 	rs.mu.Unlock()
 }
 
-// persistRun writes a finalized run's experiment, run row, aggregate stats and
-// findings to the store, which is the system of record a report is rebuilt from
-// once the live run state is evicted or the process restarts. It is best-effort:
-// a store error is logged, not fatal, so a transient backend hiccup never crashes
-// an in-flight engine — the run still serves live from memory until evicted.
-func (s *Server) persistRun(rs *runState, spec RunSpec) {
-	if s.store == nil {
-		return
+// openAuth builds how the visitors of an open run sign in. When a credential pool
+// is set each arrival gets a credential by its global index; nil leaves visits
+// unauthenticated. The login strategy takes the holder/refresh seam instead: each
+// arrival logs in and is seeded a live holder + refresh closure keyed by its arrival
+// index, mirroring the closed path.
+func (s *Server) openAuth(ctx context.Context, rs *runState, spec RunSpec) (auth.Provider, workload.WireAuthFunc, error) {
+	login, err := s.loginAuthFor(rs, spec)
+	if err != nil {
+		return nil, nil, err
 	}
-	// A persist failure is logged at ERROR, not WARN: on a durable (master/Postgres)
-	// backend it means this run's report is lost the moment it leaves the cache, so
-	// it must be alertable. It stays non-fatal — a transient backend hiccup must not
-	// crash an in-flight engine — and the in-process MemStore (the local default)
-	// does not fail mid-run, so this never fires false alarms there.
-	rep := rs.report()
-	if err := s.store.SaveExperiment(spec.Experiment); err != nil {
-		slog.Error("persist experiment failed", "run", rep.Run.ID, "err", err)
+	if login != nil {
+		// A probe finds out with its first visitor that nobody gets in, and says so in
+		// its answer. Any other run is better not started then.
+		if spec.Probe == nil || login.shared {
+			if err := login.Prewarm(ctx, 1); err != nil {
+				return nil, nil, err
+			}
+		}
+		return nil, login.arrive, nil
 	}
-	if err := s.store.SaveRun(rep.Run); err != nil {
-		slog.Error("persist run failed", "run", rep.Run.ID, "err", err)
+	if rs.bootstrap != nil {
+		// Bootstrap-signup: the provider signs up for account number i the first time a
+		// visitor comes with it, and whoever comes with it again reuses the account. It is
+		// the same provider play deferred teardown on, so every provisioned account is
+		// deprovisioned afterward.
+		return rs.bootstrap.provider, nil, nil
 	}
-	if err := s.store.SaveStats(rep.Run.ID, rep.Stats); err != nil {
-		slog.Error("persist stats failed", "run", rep.Run.ID, "err", err)
-	}
-	if err := s.store.SaveFindings(rep.Run.ID, rep.Findings); err != nil {
-		slog.Error("persist findings failed", "run", rep.Run.ID, "err", err)
-	}
+	provider, err := spec.CredentialProvider()
+	return provider, nil, err
 }
 
-// executeOpen runs the experiment with the open (arrival-rate) workload model:
-// the scheduler generates user sessions over time and returns the aggregate
-// stats + findings directly.
-func (s *Server) executeOpen(ctx context.Context, rs *runState, spec RunSpec) (obs.Stats, []domain.Finding, error) {
-	runner := s.runnerFor(rs, spec)
+// visitorOptions describes the visitors of an open run: what they walk, how they
+// pace themselves and how they sign in.
+func (s *Server) visitorOptions(rs *runState, spec RunSpec, provider auth.Provider, wireAuth workload.WireAuthFunc) workload.Options {
 	user := load.VirtualUser{ID: "user"}
 	if len(spec.Users) > 0 {
 		user = spec.Users[0]
 	}
-	// When a credential pool is set, the scheduler assigns each arrival a
-	// credential by its global session index; nil leaves sessions unauthenticated.
-	// The login strategy takes the holder/refresh seam instead: a LoginProvider is
-	// prewarmed and each arrival is seeded a live holder + refresh closure keyed by
-	// its arrival index, mirroring the closed path.
-	var provider auth.Provider
-	var wireAuth workload.WireAuthFunc
-	if login, err := s.loginAuthFor(spec, rs.guard); err != nil {
-		return obs.Stats{}, nil, err
-	} else if login != nil {
-		if err := login.Prewarm(ctx, 1); err != nil {
-			return obs.Stats{}, nil, fmt.Errorf("api: prewarm login token: %w", err)
-		}
-		wireAuth = func(ctx context.Context, userIndex int) (load.CredentialHolder, load.RefreshFunc, error) {
-			return login.seed(ctx, userIndex)
-		}
-	} else if rs.bootstrap != nil {
-		// Bootstrap-signup: the provider provisions an account per arrival index the
-		// first time the scheduler authenticates it (the deduping cache makes a repeat
-		// arrival index reuse its account). It is the same provider execute deferred
-		// teardown on, so every provisioned account is deprovisioned afterward.
-		provider = rs.bootstrap.provider
-	} else {
-		provider, err = spec.CredentialProvider()
-		if err != nil {
-			return obs.Stats{}, nil, err
-		}
-	}
-	res, err := workload.New(runner).Run(ctx, workload.Options{
+	return workload.Options{
 		Graph:    spec.Graph,
 		Start:    spec.Start,
 		MaxSteps: spec.MaxSteps,
 		Model:    *spec.Workload,
 		User:     user,
 		Seed:     spec.Seed,
-		RunID:    rs.exec.ID,
-		// The spec's optional findings block tunes the classifier thresholds
-		// (defaults when nil), identical to the closed paths.
-		Classify: spec.Findings.ClassifyConfig(),
 		// Feed the run's own collector so the SSE stream reports live progress
 		// while the open run is still generating traffic, not just at the end.
 		Collector: rs.collector,
 		// Persona mix: drives a weighted blend of entry points and pacing.
 		Segments: spec.Segments,
 		// Auth, when non-nil, makes each session authenticate as a distinct
-		// principal keyed by its arrival index (a pool wraps around its entries).
+		// principal (a pool wraps around its entries), see workload.Options.SignIn.
 		Auth: provider,
 		// WireAuth, when non-nil (the login strategy), seeds each arrival a live
-		// credential holder plus a refresh closure keyed by its arrival index, so a
-		// mid-run 401 re-acquires that session's token. Mutually exclusive with Auth.
+		// credential holder plus a refresh closure for the same account, so a mid-run
+		// 401 re-acquires that session's token. Mutually exclusive with Auth.
 		WireAuth: wireAuth,
-	})
+	}
+}
+
+// executeOpen runs the experiment with the open (arrival-rate) workload model: the
+// scheduler generates user sessions over time.
+func (s *Server) executeOpen(ctx context.Context, rs *runState, spec RunSpec) error {
+	provider, wireAuth, err := s.openAuth(ctx, rs, spec)
 	if err != nil {
-		return obs.Stats{}, nil, err
+		return err
 	}
-	findings := res.Findings
-	// Open-model auth-setup skips are otherwise INVISIBLE: a session whose credential
-	// could not be acquired is dropped and the run reports the survivors as healthy. The
-	// scheduler counts them (res.SetupErrors) but they never reach the report on their
-	// own — surface them here as a run note, and past a threshold as a finding, so a run
-	// where most sessions failed to authenticate is not mistaken for a clean one.
-	if res.SetupErrors > 0 {
-		note := setupErrorNote(res.SetupErrors, res.Launched, res.FirstSetupError)
-		rs.mu.Lock()
-		rs.staticNotes = append(rs.staticNotes, note)
-		rs.mu.Unlock()
-		if isSignificantSetupFailure(res.SetupErrors, res.Launched) {
-			findings = append(findings, authSetupFinding(rs.exec.ID, res.SetupErrors, res.Launched, s.now()))
-		}
+	rs.live.describe(domain.Probe{}, spec.RequestsPerVisit())
+	opts := s.visitorOptions(rs, spec, provider, wireAuth)
+	opts.Aggregator = obs.NewAggregator()
+	opts.Visitors = &rs.live.visitors
+	res, err := workload.New(s.runnerFor(rs, spec)).Run(ctx, opts)
+	if err != nil {
+		return err
 	}
-	return res.Stats, findings, nil
+	rs.conclude(spec, rs.judge(ctx, spec, opts.Aggregator, res.Dropped), rs.missing(spec, res)...)
+	return nil
+}
+
+// missing notes which visits of an open run could not be sent: those that could not sign
+// in, and those turned away because too many were already open. Both are invisible
+// otherwise, and the run would report the survivors as healthy. When a good part of the
+// visitors never signed in, that is a problem of its own.
+func (rs *runState) missing(spec RunSpec, res workload.Result) []domain.Finding {
+	if res.Dropped > 0 {
+		all, open := res.Dropped+res.Launched, spec.Workload.MaxConcurrency
+		rs.note(domain.Text{
+			domain.English: fmt.Sprintf("%d of %d visits were not sent, because %d were open already.", res.Dropped, all, open),
+			domain.Korean:  fmt.Sprintf("방문 %d번 중 %d번은 보내지 못했어요. 이미 %d개가 열려 있었어요.", all, res.Dropped, open),
+		})
+	}
+	if res.SetupErrors == 0 {
+		return nil
+	}
+	rs.note(signInNote(res.SetupErrors, res.Launched, res.FirstSetupError))
+	if float64(res.SetupErrors) <= signInTolerance*float64(res.Launched) {
+		return nil
+	}
+	return []domain.Finding{signInFinding(rs.exec.ID, res.SetupErrors, res.Launched)}
 }
 
 // runnerFor builds the load.Runner for a run: always guarded by the run's
-// safety policy, and wired to stream live per-request events when the run opted
-// into tracing. Extra options (e.g. a WithResultSink that folds each result into
-// the collector incrementally) are appended last so callers can layer on behavior
-// without duplicating the guard/event-sink wiring.
+// safety policy, and wired to the live view. Extra options (e.g. a WithResultSink
+// that folds each result into the collector incrementally) are appended last so
+// callers can layer on behavior without duplicating the guard/event-sink wiring.
 func (s *Server) runnerFor(rs *runState, spec RunSpec, extra ...load.RunnerOption) *load.Runner {
-	opts := []load.RunnerOption{
-		load.WithGuard(rs.guard),
-		load.WithCorrelationIDs(rs.exec.ID, scenarioIDForSpec(spec)),
-		// The experiment's deviation rate flows into every session's walk (both
-		// the closed Run fan-out and the open scheduler's RunSession); 0 — the
-		// default — leaves the weighted happy path untouched.
-		load.WithDeviation(spec.Experiment.Params.DeviationRate),
-	}
+	opts := s.baseRunnerOptions(rs, spec)
 	if spec.Workload != nil {
 		// Closed-model think time: Run paces each user from the workload model's
 		// range. The open path is unaffected — its scheduler passes think to
 		// RunSession explicitly, and the runner-level value applies only to Run.
 		opts = append(opts, load.WithThinkTime(spec.Workload.ThinkTime))
 	}
-	if rs.heat != nil || rs.trace != nil || rs.latency != nil {
-		heat, trace, latency := rs.heat, rs.trace, rs.latency
-		opts = append(opts, load.WithEventSink(func(e load.StepEvent) {
-			if heat != nil {
-				heat.record(e)
-			}
-			if trace != nil {
-				trace.add(e)
-			}
-			// Terminal events mark reaching a no-request node (done/exit); they
-			// carry no latency, so keep them out of the latency grid.
-			if latency != nil && !e.Terminal {
-				latency.record(e.LatencyMs, time.Now())
-			}
-		}))
-	}
+	opts = append(opts, load.WithEventSink(rs.live.saw))
 	opts = append(opts, extra...)
 	return load.NewRunner(s.adapter, spec.TargetEnv.BaseURL, spec.Templates, opts...)
 }
 
-// executeLocal runs the experiment in-process via the load.Runner, folding each
-// step into the run's collector and finding aggregator as it completes rather
-// than materializing the whole run first. The result sink fires from many session
-// goroutines at once; both the collector's Record and the aggregator's Add are
-// mutex-guarded, so the sink is safe for concurrent use. Each observation is
-// stamped with s.now() at the moment its result is recorded (its completion time),
-// matching the latency heatmap beside it, so the timestamp-ordered availability
-// classifier reflects real per-request timing; stats are unaffected (they ignore TS).
-func (s *Server) executeLocal(ctx context.Context, rs *runState, spec RunSpec, agg *obs.Aggregator) error {
+// baseRunnerOptions are what every request of a run obeys, however it is sent.
+func (s *Server) baseRunnerOptions(rs *runState, spec RunSpec) []load.RunnerOption {
+	return []load.RunnerOption{
+		load.WithGuard(rs.guard),
+		load.WithSkipTLSVerify(spec.TargetEnv.SkipTLSVerify),
+		load.WithCorrelationIDs(rs.exec.ID, scenarioIDForSpec(spec)),
+		// The experiment's deviation rate flows into every session's walk (both
+		// the closed Run fan-out and the open scheduler's visits); 0 — the
+		// default — leaves the weighted happy path untouched.
+		load.WithDeviation(spec.Experiment.Params.DeviationRate),
+	}
+}
+
+// soloRunner sends the visits of a probe that are walked alone.
+func (s *Server) soloRunner(rs *runState, spec RunSpec) *load.Runner {
+	opts := append(s.baseRunnerOptions(rs, spec),
+		load.WithEventSink(rs.live.saw),
+		load.WithPatience(time.Duration(spec.Probe.PatienceSeconds)*time.Second))
+	return load.NewRunner(s.adapter, spec.TargetEnv.BaseURL, spec.Templates, opts...)
+}
+
+// executeLocal runs a fixed number of users in this process, folding each step into the
+// run's collector and aggregator as it completes. The result sink fires from many
+// session goroutines at once; both are safe for that. Each observation is stamped with
+// the moment its request completed.
+func (s *Server) executeLocal(ctx context.Context, rs *runState, spec RunSpec) error {
+	agg := obs.NewAggregator()
 	sink := func(res load.StepResult) {
-		cls := errorClass(res)
-		rs.collector.Record(res.Resp.StatusCode, res.Resp.LatencyMs, cls)
-		agg.Add(obs.RequestObservation{
-			APIID:      res.NodeID,
-			StatusCode: res.Resp.StatusCode,
-			LatencyMs:  res.Resp.LatencyMs,
-			ErrorClass: cls,
-			TS:         s.now(),
-			// Evidence context: the runner stamps each result with its session's
-			// walk seed (spec.Seed + pool index for the closed model), so the
-			// index reproduce needs is the seed's offset from the run seed. The
-			// path is attached to failed steps only — see load.StepResult.
-			SessionID: res.UserID,
-			Seed:      res.Seed,
-			UserIndex: res.Seed - spec.Seed,
-			Path:      res.Path,
-		})
+		o := workload.Observe(res, "", "", spec.Seed, s.now())
+		rs.collector.Record(o.StatusCode, o.LatencyMs, o.ErrorClass)
+		agg.Add(o)
 	}
 	// Wiring the sink at construction makes the Runner stream each result into the
 	// collector + aggregator and return nothing, so a huge in-process run never
@@ -349,6 +332,7 @@ func (s *Server) executeLocal(ctx context.Context, rs *runState, spec RunSpec, a
 	}
 	runner := s.runnerFor(rs, spec, load.WithResultSink(sink))
 	_, err = runner.Run(ctx, spec.Graph, spec.Start, spec.MaxSteps, users, spec.Seed)
+	rs.conclude(spec, rs.judge(ctx, spec, agg, 0))
 	return err
 }
 
@@ -375,7 +359,7 @@ func (s *Server) authenticateClosedUsers(ctx context.Context, rs *runState, spec
 	// not refresh mid-run.
 	if rs.bootstrap != nil {
 		if err := rs.bootstrap.Prewarm(ctx, len(users)); err != nil {
-			return nil, fmt.Errorf("api: prewarm bootstrap accounts: %w", err)
+			return nil, err
 		}
 		for i := range users {
 			cred, err := rs.bootstrap.provider.Acquire(ctx, i)
@@ -388,11 +372,11 @@ func (s *Server) authenticateClosedUsers(ctx context.Context, rs *runState, spec
 	}
 
 	// Login strategy: holder + refresh per user, minted from the login flow.
-	if login, err := s.loginAuthFor(spec, rs.guard); err != nil {
+	if login, err := s.loginAuthFor(rs, spec); err != nil {
 		return nil, err
 	} else if login != nil {
 		if err := login.Prewarm(ctx, len(users)); err != nil {
-			return nil, fmt.Errorf("api: prewarm login tokens: %w", err)
+			return nil, err
 		}
 		for i := range users {
 			holder, refresh, err := login.seed(ctx, i)
@@ -422,11 +406,10 @@ func (s *Server) authenticateClosedUsers(ctx context.Context, rs *runState, spec
 	return users, nil
 }
 
-// executeDistributed dials each worker, fans the run's virtual users out across
-// them via a cluster.Coordinator, and feeds the returned per-step results into
-// the same collector + finding aggregator the local path uses, so findings are
-// produced identically regardless of topology.
-func (s *Server) executeDistributed(ctx context.Context, rs *runState, spec RunSpec, agg *obs.Aggregator) error {
+// executeDistributed dials each worker, fans the run's virtual users out across them via
+// a cluster.Coordinator, and feeds the results into the same collector and aggregator the
+// local path uses, so a run is judged the same way wherever its requests come from.
+func (s *Server) executeDistributed(ctx context.Context, rs *runState, spec RunSpec) error {
 	conns, closeAll, err := dialWorkers(spec.Workers)
 	if err != nil {
 		return err
@@ -438,17 +421,10 @@ func (s *Server) executeDistributed(ctx context.Context, rs *runState, spec RunS
 		return fmt.Errorf("api: build coordinator: %w", err)
 	}
 
-	shardSpec := shardSpecFor(spec, rs.exec.ID)
-	// Fold each shard step into the collector + aggregator as it streams in via
-	// DistributeInto, rather than receiving one ShardStep per request for the whole
-	// run and looping it: bounded master memory at any request volume. The sink
-	// fires concurrently from every shard's receive loop; collector.Record and
-	// agg.Add are both mutex-guarded, so it is safe for concurrent use. The master
-	// stamps each streamed worker result with s.now() at receive time, so the
-	// timestamp-ordered availability classifier reflects per-request timing; stats
-	// ignore TS and are unaffected. The coordinator splits the pool by count and each
-	// worker synthesizes its own shard of users, so only poolSize crosses here —
-	// never a materialized user array.
+	agg := obs.NewAggregator()
+	// The sink fires concurrently from the receive loop of every shard. A request is
+	// stamped with the moment its result arrived here. The coordinator splits the pool by
+	// count and each worker makes up its own shard of users, so only a number crosses.
 	sink := func(st cluster.ShardStep) {
 		rs.collector.Record(st.StatusCode, st.LatencyMs, st.ErrorClass)
 		o := obs.RequestObservation{
@@ -457,56 +433,64 @@ func (s *Server) executeDistributed(ctx context.Context, rs *runState, spec RunS
 			LatencyMs:  st.LatencyMs,
 			ErrorClass: st.ErrorClass,
 			TS:         s.now(),
+			More:       st.More,
 		}
-		// Evidence context, reconstructed master-side: workers name every user
-		// user-<global index> and seed it spec.Seed + global index (a stable
-		// contract — see cluster worker's buildUsers/RunShard), so the streamed
-		// id alone yields the reproduce coordinates. The per-request path does
-		// not cross the wire, so distributed evidence carries coordinates but
-		// no journeys; an id that does not match the contract carries nothing
-		// rather than fabricated coordinates. (The worker-aggregated Summary
-		// path is coarser still and carries no evidence at all — see
-		// obs.FindingsFromSummary.)
+		// Workers name every user after its place in the whole pool, which is what tells
+		// the visitors apart.
 		if idx, ok := globalUserIndex(st.UserID); ok {
 			o.SessionID = st.UserID
-			o.Seed = spec.Seed + idx
 			o.UserIndex = idx
 		}
 		agg.Add(o)
 	}
-	if _, err := coord.DistributeInto(ctx, shardSpec, spec.PoolSize(), sink); err != nil {
-		return fmt.Errorf("api: distribute run: %w", err)
+	_, err = coord.DistributeInto(ctx, shardSpecFor(spec, rs.exec.ID), spec.PoolSize(), sink)
+	if err != nil && ctx.Err() == nil {
+		// Part of the load never came, so "it held" would be a guess.
+		return workerFailed(spec.Workers, err)
 	}
-	return nil
+	rs.conclude(spec, rs.judge(ctx, spec, agg, 0))
+	return err
 }
 
-// executeDistributedSummary runs a distributed experiment with worker-side
-// aggregation: each worker folds its whole shard into one summary and the master
-// merges them, so no per-request results cross the network. It returns run-wide
-// stats and findings derived from the merged summary — coarser than the
-// streaming path (run-wide, not per-endpoint, no run-length availability), which
-// is the documented trade for bounded cost at huge volumes.
-func (s *Server) executeDistributedSummary(ctx context.Context, rs *runState, spec RunSpec) (obs.Stats, []domain.Finding, error) {
+// workerFailed tells which of the workers brought a run down.
+func workerFailed(workers []string, err error) error {
+	var failed *cluster.WorkerError
+	if !errors.As(err, &failed) || failed.Index >= len(workers) {
+		return err
+	}
+	addr, why := workers[failed.Index], failed.Err
+	if said, ok := status.FromError(why); ok {
+		why = errors.New(said.Message())
+		if said.Code() == codes.Unavailable {
+			return domain.Tell(
+				fmt.Sprintf("the worker at %s can't be reached any more, and part of the load is gone with it, so there is no result: %s", addr, said.Message()),
+				fmt.Sprintf("워커 %s와 연결이 끊겼어요. 부하의 일부가 빠져서 결과를 낼 수 없어요. (%s)", addr, said.Message()))
+		}
+	}
+	return domain.TellWhy(
+		fmt.Sprintf("the worker at %s gave up, so there is no result: ", addr),
+		fmt.Sprintf("워커 %s가 끝까지 보내지 못해서 결과를 낼 수 없어요. ", addr), why)
+}
+
+// executeDistributedSummary runs a distributed experiment in which each worker adds up its
+// own shard, so no single request crosses the network. That is what bounds the cost at
+// huge volumes, and why nobody can say afterwards in which step something went wrong.
+func (s *Server) executeDistributedSummary(ctx context.Context, rs *runState, spec RunSpec) error {
 	conns, closeAll, err := dialWorkers(spec.Workers)
 	if err != nil {
-		return obs.Stats{}, nil, err
+		return err
 	}
 	defer closeAll()
 
 	coord, err := cluster.NewCoordinator(conns...)
 	if err != nil {
-		return obs.Stats{}, nil, fmt.Errorf("api: build coordinator: %w", err)
+		return fmt.Errorf("api: build coordinator: %w", err)
 	}
-
-	summary, err := coord.DistributeSummary(ctx, shardSpecFor(spec, rs.exec.ID), spec.PoolSize())
-	if err != nil {
-		return obs.Stats{}, nil, fmt.Errorf("api: distribute summary: %w", err)
+	if err := coord.DistributeSummary(ctx, shardSpecFor(spec, rs.exec.ID), spec.PoolSize(), rs.collector); err != nil {
+		return workerFailed(spec.Workers, err)
 	}
-	// Classification happens master-side on the merged summary, so the spec's
-	// findings block (defaults when nil) applies here without traveling to the
-	// workers.
-	cfg := spec.Findings.ClassifyConfig()
-	return summary.Stats(), obs.FindingsFromSummary(rs.exec.ID, summary, cfg), nil
+	rs.conclude(spec, nil)
+	return nil
 }
 
 // dialWorkers opens an insecure gRPC client connection to each worker address
@@ -571,6 +555,7 @@ func shardSpecFor(spec RunSpec, runID domain.ID) cluster.ShardSpec {
 		Graph:         spec.Graph,
 		Templates:     spec.Templates,
 		TargetBaseURL: spec.TargetEnv.BaseURL,
+		SkipTLSVerify: spec.TargetEnv.SkipTLSVerify,
 		Start:         spec.Start,
 		MaxSteps:      spec.MaxSteps,
 		Seed:          spec.Seed,
@@ -592,12 +577,8 @@ func shardSpecFor(spec RunSpec, runID domain.ID) cluster.ShardSpec {
 	}
 }
 
-// globalUserIndex extracts the global user index from a worker-built session
-// id. Workers name shard users "user-<global index>" (cluster's buildUsers)
-// and seed each one spec.Seed + global index, so the id is the only thing the
-// master needs to recover a streamed result's reproduce coordinates. It
-// reports false for any id outside that contract, in which case the caller
-// must attach no coordinates rather than fabricated ones.
+// globalUserIndex extracts the place in the whole pool from the id a worker gave a user,
+// "user-<index>" (cluster's buildUsers). It reports false for any other id.
 func globalUserIndex(userID string) (int64, bool) {
 	const prefix = "user-"
 	if !strings.HasPrefix(userID, prefix) {
@@ -615,17 +596,4 @@ func scenarioIDForSpec(spec RunSpec) domain.ID {
 		return spec.Graph.ID
 	}
 	return spec.Experiment.ScenarioGraphID
-}
-
-func errorClass(res load.StepResult) string {
-	// A class stamped by the runtime (e.g. obs.ErrorClassAuthRefresh on an
-	// exhausted-refresh 401) wins — it carries semantics the status/Err alone do
-	// not, and lets the aggregator excuse the auth churn from the error rate.
-	if res.ErrorClass != "" {
-		return res.ErrorClass
-	}
-	if res.Err != nil {
-		return "transport"
-	}
-	return ""
 }

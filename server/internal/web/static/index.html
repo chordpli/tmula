@@ -1,19 +1,15 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="utf-8" />
+    <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3Epath{fill:%2310181b}.b{fill:%23d1003f}@media(prefers-color-scheme:dark){path{fill:%23edf2f1}.b{fill:%23ff5c74}}%3C/style%3E%3Cpath d='M10 0H18V7.5L10 11.5Z'/%3E%3Cpath class='b' d='M6 17L14 13V24H6Z'/%3E%3C/svg%3E" />
     <title>tmula</title>
+    <script type="module" crossorigin src="/assets/app.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/app.css">
   </head>
-  <body style="font-family: system-ui, sans-serif; max-width: 40rem; margin: 4rem auto; padding: 0 1rem;">
-    <h1>tmula</h1>
-    <p>Real-user traffic simulator — the engine is running, but the browser
-      console wasn't built into this binary.</p>
-    <p>To open the full control-plane UI, stop this and run:</p>
-    <pre style="background:#f4f4f4;padding:0.75rem 1rem;border-radius:6px;overflow:auto;"><code>make web</code></pre>
-    <p style="color:#555">(builds the React UI into the binary and serves it here on
-      <code>:8080</code>). Prefer the command line? Use
-      <code>tmula run scenario.yaml</code> — no server needed.</p>
-    <p><a href="/healthz">health check</a></p>
+  <body>
+    <div id="root"></div>
   </body>
 </html>

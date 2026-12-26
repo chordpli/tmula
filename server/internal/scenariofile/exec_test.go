@@ -64,7 +64,7 @@ func TestExpandAuthExec(t *testing.T) {
 	if spec.Experiment.Params.AuthStrategy != domain.CredExec {
 		t.Errorf("experiment auth strategy = %q, want exec", spec.Experiment.Params.AuthStrategy)
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("expanded exec spec failed validation: %v", err)
 	}
 }

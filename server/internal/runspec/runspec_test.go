@@ -52,14 +52,9 @@ func twoEntryPool() *domain.CredentialPool {
 	}
 }
 
-// TestValidateCredentialPoolInvariant pins the invariant that is load-bearing
-// for reproduce fidelity: a spec combining a credential pool with distributed
-// workers (Workers > 0 or AggregateWorkers) must be rejected by Validate.
-//
-// This invariant is what guarantees distributed runs are always unauthenticated,
-// so CredentialProvider returns (nil, nil) for them and the reproduce path
-// (sessionUser in reproduce.go) keeps the replayed session user-consistent.
-// If this test breaks, the reproduce fidelity guarantee breaks silently too.
+// TestValidateCredentialPoolInvariant: secrets must not travel to other machines, so a
+// spec combining inline credentials with distributed workers (Workers or
+// AggregateWorkers) must be rejected by Validate.
 func TestValidateCredentialPoolInvariant(t *testing.T) {
 	base := func() runspec.RunSpec { return minimalSpec("http://127.0.0.1:1") }
 
@@ -77,12 +72,10 @@ func TestValidateCredentialPoolInvariant(t *testing.T) {
 		s.Workers = []string{"127.0.0.1:65535"}
 		err := s.Validate()
 		if err == nil {
-			t.Fatal("credential pool + Workers must be rejected (load-bearing for reproduce fidelity)")
+			t.Fatal("credential pool + Workers must be rejected")
 		}
-		// The rejection message must explain the reason so the operator
-		// understands why and can distinguish it from other validation errors.
-		if !strings.Contains(err.Error(), "worker") {
-			t.Errorf("rejection message should mention workers, got: %v", err)
+		if !strings.Contains(err.Error(), "only this machine knows the tokens") {
+			t.Errorf("the refusal should say why, got: %v", err)
 		}
 	})
 
@@ -92,10 +85,10 @@ func TestValidateCredentialPoolInvariant(t *testing.T) {
 		s.AggregateWorkers = true
 		err := s.Validate()
 		if err == nil {
-			t.Fatal("credential pool + AggregateWorkers must be rejected (load-bearing for reproduce fidelity)")
+			t.Fatal("credential pool + AggregateWorkers must be rejected")
 		}
-		if !strings.Contains(err.Error(), "worker") {
-			t.Errorf("rejection message should mention workers, got: %v", err)
+		if !strings.Contains(err.Error(), "only this machine knows the tokens") {
+			t.Errorf("the refusal should say why, got: %v", err)
 		}
 	})
 
@@ -106,7 +99,7 @@ func TestValidateCredentialPoolInvariant(t *testing.T) {
 		s.AggregateWorkers = true
 		err := s.Validate()
 		if err == nil {
-			t.Fatal("credential pool + Workers + AggregateWorkers must be rejected (load-bearing for reproduce fidelity)")
+			t.Fatal("credential pool + Workers + AggregateWorkers must be rejected")
 		}
 	})
 
@@ -140,8 +133,8 @@ func TestValidateRejectsUnresolvedSource(t *testing.T) {
 	if err == nil {
 		t.Fatal("a pool carrying an unresolved source must be rejected by the run path")
 	}
-	if !strings.Contains(err.Error(), "resolved") {
-		t.Errorf("rejection should explain the source must be resolved, got: %v", err)
+	if !strings.Contains(err.Error(), "without --engine") {
+		t.Errorf("the refusal should say what to do, got: %v", err)
 	}
 
 	// A resolved pool (entries, no source) is still accepted.
@@ -336,8 +329,8 @@ func TestValidateDistributedSourceAuth(t *testing.T) {
 		if err == nil {
 			t.Fatal("a source pool without workers must stay rejected (the server must not read a client path)")
 		}
-		if !strings.Contains(err.Error(), "resolved") {
-			t.Errorf("rejection should explain the source must be resolved (single-node), got: %v", err)
+		if !strings.Contains(err.Error(), "without --engine") {
+			t.Errorf("the refusal should say what to do, got: %v", err)
 		}
 	})
 

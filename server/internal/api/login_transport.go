@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,7 +28,7 @@ import (
 // non-sensitive subject (a principal id for evidence); when empty it too is
 // auto-detected. The login flow itself is a normal graph: a single POST is the
 // common case, but a multi-step login (fetch a CSRF token, then POST it) works
-// because RunOnce threads each step's captures into the next.
+// because RunOnceCapture threads each step's captures into the next.
 type LoginFlow struct {
 	Graph      domain.ScenarioGraph
 	Templates  map[domain.ID]domain.APITemplate
@@ -34,6 +36,8 @@ type LoginFlow struct {
 	MaxSteps   int
 	TokenVar   string
 	SubjectVar string
+	// Shared says that one login serves everybody.
+	Shared bool
 	// Entries, when present, is the credential POOL of login-INPUT rows the P8
 	// multi-user login path logs in with: each domain.Credential is a row where
 	// Subject is the username and Secret is the password (NOT a pre-issued token).
@@ -42,9 +46,8 @@ type LoginFlow struct {
 	// (plus {{.subject}}/{{.secret}} aliases) BEFORE walking the flow, so a login
 	// body like {"username":"{{.username}}","password":"{{.password}}"} authenticates
 	// each VU as a different account, each minting (and re-minting on expiry) its own
-	// token. The minted credential's Subject defaults to the row's username so a
-	// finding/reproduce identifies which user — unless an explicit SubjectVar (or an
-	// auto-detected subject) overrides it. Empty Entries is the unchanged
+	// token. The minted credential's Subject defaults to the row's username — unless an
+	// explicit SubjectVar (or an auto-detected subject) overrides it. Empty Entries is the unchanged
 	// single-identity login: no row is seeded and {{.username}}/{{.password}} render
 	// empty. The passwords are in-process secrets (Credential.Secret is json:"-").
 	Entries []domain.Credential
@@ -69,8 +72,7 @@ type LoginFlow struct {
 const loginMaxStepsDefault = 8
 
 // NewLoginTokenFunc compiles a login flow into an auth.TokenFunc: each call walks
-// the flow once (via the findings-isolated load.RunOnce, so the minted traffic
-// never lands in the run's observations), captures the token (and subject) from
+// the flow once (via load.RunOnceCapture), captures the token (and subject) from
 // the response, and returns a domain.Credential. The runner must already be wired
 // with the run's safety guard so the login endpoint is allowlist-checked and rate-
 // capped exactly like the simulated traffic.
@@ -135,7 +137,11 @@ func NewLoginTokenFunc(runner *load.Runner, flow LoginFlow, baseSeed int64) (aut
 		}
 		captured, final, err := runner.RunOnceCapture(ctx, flow.Graph, nodeTmpl, flow.Start, maxSteps, user, baseSeed+int64(userIndex))
 		if err != nil {
-			return domain.Credential{}, enrichLoginError(flow, userIndex, row, err)
+			return domain.Credential{}, signInError(flow, row, err)
+		}
+		own, old := final.Own(slices.Collect(maps.Values(flow.Templates))...)
+		if !flow.Shared {
+			final = own
 		}
 		// Explicit capture is authoritative; auto-detect only fills what was not
 		// explicitly captured. Detect once so the token and (when not explicitly
@@ -153,16 +159,11 @@ func NewLoginTokenFunc(runner *load.Runner, flow LoginFlow, baseSeed int64) (aut
 			load.LogAutoCaptureSource(autoSource)
 		}
 		if token == "" {
-			if flow.TokenVar == "" {
-				return domain.Credential{}, fmt.Errorf("api: login user %d: could not auto-detect a token in the login response; set an explicit capture path", userIndex)
-			}
-			return domain.Credential{}, fmt.Errorf("api: login user %d captured no token from variable %q", userIndex, flow.TokenVar)
+			return domain.Credential{}, load.NoToken(false, flow.TokenVar, old, final.Body)
 		}
-		cred := domain.Credential{Secret: token}
+		cred := domain.Credential{Secret: token, Cookies: final.Cookies, InCookie: flow.TokenVar == "" && load.FromCookie(autoSource)}
 		// Subject precedence: an explicit SubjectVar wins, then an auto-detected
-		// subject, then the login-input row's username (so a multi-user finding/
-		// reproduce identifies which account). The single-identity path (no row) keeps
-		// the SubjectVar-or-auto-detect behavior exactly as before.
+		// subject, then the login-input row's username.
 		switch {
 		case flow.SubjectVar != "":
 			cred.Subject = captured[flow.SubjectVar]
@@ -180,29 +181,20 @@ func NewLoginTokenFunc(runner *load.Runner, flow LoginFlow, baseSeed int64) (aut
 	}, nil
 }
 
-// enrichLoginError turns a bare "runOnce node ... returned status 401" login failure
-// into an actionable one: it names the request target (method + path of the login token
-// node) and the row SUBJECT that failed to authenticate (never the password), and — when
-// the login flow still carries a REPLACE_ME_* placeholder (the scenariofile guard would
-// normally catch this at expand time, but a programmatically-built or web-authored flow
-// bypasses it) — appends the fill-it-in hint. The user INDEX is supplied by the enclosing
-// LoginProvider.Acquire wrap, so it need not be repeated here. No secret is included: the
-// subject is non-sensitive and the body/headers are never echoed, only their placeholder
-// presence is reported.
-func enrichLoginError(flow LoginFlow, userIndex int, row domain.Credential, cause error) error {
-	target := ""
-	if tmpl, ok := loginTokenTemplate(flow); ok && tmpl.Method != "" {
-		target = " at " + tmpl.Method + " " + tmpl.Path
-	}
-	who := fmt.Sprintf("user %d", userIndex)
+// signInError says who could not sign in and why. It names the account of the row, if
+// there is one, and never the password. A placeholder that is still in the login gets a
+// hint: the scenario file check would have caught it, but not every login comes from a
+// file.
+func signInError(flow LoginFlow, row domain.Credential, cause error) error {
+	en, ko := "signing in failed", "로그인하지 못했어요"
 	if row.Subject != "" {
-		who = fmt.Sprintf("user %d subject %q", userIndex, row.Subject)
+		en, ko = fmt.Sprintf("signing in as %q failed", row.Subject), fmt.Sprintf("%q 계정으로 로그인하지 못했어요", row.Subject)
 	}
-	err := fmt.Errorf("api: login flow failed for %s%s: %w", who, target, cause)
 	if loginFlowHasPlaceholder(flow) {
-		return fmt.Errorf("%w — the login flow still contains a REPLACE_ME_* placeholder; fill the secret or pass --auth-source", err)
+		en += ", with a REPLACE_ME_* in the login that is still to be filled in (or pass --auth-source)"
+		ko += ". 로그인 정보에 REPLACE_ME가 남아 있어요. 채우거나 --auth-source를 쓰세요"
 	}
-	return err
+	return domain.TellWhy(en+": ", ko+". ", cause)
 }
 
 // loginFlowHasPlaceholder reports whether any login template body or header value still
@@ -272,7 +264,7 @@ func NewRefreshTokenFunc(runner *load.Runner, refreshTmpl domain.APITemplate, ba
 		user := load.VirtualUser{
 			ID:   "refresh-" + strconv.Itoa(userIndex),
 			Vars: vars,
-			Cred: domain.Credential{Subject: cur.Subject, Secret: cur.Secret},
+			Cred: domain.Credential{Subject: cur.Subject, Secret: cur.Secret, Cookies: cur.Cookies},
 		}
 		_, final, err := runner.RunOnceCapture(ctx, graph, nodeTmpl, refreshNodeID, 1, user, baseSeed+int64(userIndex))
 		if err != nil {
@@ -297,6 +289,8 @@ func NewRefreshTokenFunc(runner *load.Runner, refreshTmpl domain.APITemplate, ba
 			Secret:    token,
 			Refresh:   refresh,
 			ExpiresIn: expiresIn,
+			Cookies:   final.Cookies,
+			InCookie:  load.FromCookie(source),
 		}, nil
 	}
 }

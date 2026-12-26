@@ -26,7 +26,7 @@ flow:
 	if got := spec.Experiment.Params.DeviationRate; got != 0.25 {
 		t.Errorf("deviationRate = %v, want 0.25", got)
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("expanded spec failed validation: %v", err)
 	}
 }

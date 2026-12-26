@@ -209,6 +209,31 @@ func TestRunCorrelationDefaultsScenarioIDFromGraph(t *testing.T) {
 	assertHeader(t, got, HeaderScenarioID, "graph-default")
 }
 
+// TestTheSameRequestAgain: some servers take a thing from everybody only once. To see that,
+// one has to know who has sent the same before, wherever it stands.
+func TestTheSameRequestAgain(t *testing.T) {
+	sut := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer sut.Close()
+	graph := domain.ScenarioGraph{ID: "g", Nodes: []domain.Node{{ID: "like", APITemplateID: "t"}}}
+	ask := func(method, path, body string) uint64 {
+		r := NewRunner(NewRESTAdapter(2*time.Second), sut.URL, map[domain.ID]domain.APITemplate{"t": {Method: method, Path: path, PayloadTemplate: body}})
+		got, err := r.Run(t.Context(), graph, "like", 1, []VirtualUser{{ID: "a"}, {ID: "b"}}, 1)
+		if err != nil || len(got) != 2 || got[0].Err != nil || got[0].Sent == 0 || got[0].Sent != got[1].Sent {
+			t.Fatalf("%s %s %s: %v, %+v", method, path, body, err, got)
+		}
+		return got[0].Sent
+	}
+	seen := make(map[uint64]string)
+	for _, c := range [][3]string{{"POST", "/likes/1", ""}, {"POST", "/likes/2", ""}, {"PUT", "/likes/1", ""}, {"POST", "/likes?post=1", ""},
+		{"POST", "/likes", `{"post":1}`}, {"POST", "/likes", `{"post":2}`}} {
+		if n := ask(c[0], c[1], c[2]); seen[n] != "" {
+			t.Errorf("%v is taken for %s", c, seen[n])
+		} else {
+			seen[n] = fmt.Sprint(c)
+		}
+	}
+}
+
 func TestRunExtractsResponseVariablesPerSession(t *testing.T) {
 	var mu sync.Mutex
 	cartBodies := map[string]string{}

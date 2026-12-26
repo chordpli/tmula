@@ -3,6 +3,8 @@ package importer
 import (
 	"strings"
 	"testing"
+
+	"github.com/chordpli/tmula/server/internal/domain"
 )
 
 // albLog is adapted from the documented example entries of an Application Load
@@ -101,7 +103,7 @@ func TestFromAccessLogRequiresCloudFrontFieldsHeader(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error for a CloudFront log without a #Fields header")
 	}
-	if len(stats.SkippedSamples) == 0 || !strings.Contains(stats.SkippedSamples[0].Reason, "#Fields") {
+	if len(stats.SkippedSamples) == 0 || !strings.Contains(stats.SkippedSamples[0].Reason[domain.English], "#Fields") {
 		t.Errorf("skipped samples = %+v, want a reason mentioning the #Fields header", stats.SkippedSamples)
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/chordpli/tmula/server/internal/domain"
-	"github.com/chordpli/tmula/server/internal/load"
 	"github.com/chordpli/tmula/server/internal/scenariofile"
 )
 
@@ -122,8 +121,8 @@ func TestFromAccessLogLearnsBranchingGraph(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Expand(learned): %v", err)
 	}
-	if spec.Workload == nil || spec.Workload.Kind != domain.WorkloadOpen {
-		t.Errorf("learned scenario should suggest an open workload, got %+v", spec.Workload)
+	if spec.Probe == nil || spec.Probe.PeakRPS != 50 {
+		t.Errorf("learned scenario should suggest how far to push, got %+v", spec.Probe)
 	}
 	if sc.MaxSteps < 4 {
 		t.Errorf("maxSteps = %d, want >= 4", sc.MaxSteps)
@@ -220,13 +219,25 @@ func TestFromAccessLogSamplesSkippedLines(t *testing.T) {
 	if !strings.HasPrefix(first.Text, "garbage-") {
 		t.Errorf("sample text = %q, want the raw line prefix", first.Text)
 	}
-	if first.Reason == "" {
-		t.Error("sample reason must not be empty")
+	if first.Reason[domain.English] == "" || first.Reason[domain.Korean] == "" {
+		t.Errorf("reason = %q, want it in both languages", first.Reason)
 	}
 	for _, s := range stats.SkippedSamples {
 		if s.Line == 2 {
 			t.Errorf("asset line 2 must not be sampled as a parse failure: %+v", s)
 		}
+	}
+}
+
+func TestALineCannotDriveTheTerminal(t *testing.T) {
+	log := `1.1.1.1 - - [10/Jun/2026:10:00:00 +0000] "GET /a HTTP/1.1" 200 1 "-" "ua"` + "\n" +
+		"broken \x1b[31m\x1b]0;OWNED\x07 줄\n"
+	_, stats, err := FromAccessLog([]byte(log))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stats.SkippedSamples) != 1 || stats.SkippedSamples[0].Text != "broken [31m]0;OWNED 줄" {
+		t.Errorf("samples = %+v", stats.SkippedSamples)
 	}
 }
 
@@ -249,77 +260,5 @@ func TestFromAccessLogSessionGapOption(t *testing.T) {
 	}
 	if stats.Sessions != 2 {
 		t.Errorf("50s gap: sessions = %d, want 2", stats.Sessions)
-	}
-}
-
-func TestFromAccessLogPromotesVariables(t *testing.T) {
-	// Three clients hit /product/{id} with three distinct ids (101 hottest)
-	// and one walks into the nested /product/{id}/reviews. With promotion on,
-	// the collapsed segment becomes a template variable in the existing
-	// {{.var}} representation (load.Render's variable system) instead of
-	// pinning every session to the single most-observed resource, and the
-	// observed values are reported as a sample pool capped at the option.
-	log := `1.1.1.1 - - [10/Jun/2026:10:00:00 +0000] "GET /browse HTTP/1.1" 200 1 "-" "ua-a"
-1.1.1.1 - - [10/Jun/2026:10:00:04 +0000] "GET /product/101 HTTP/1.1" 200 1 "-" "ua-a"
-1.1.1.1 - - [10/Jun/2026:10:00:08 +0000] "GET /product/101/reviews HTTP/1.1" 200 1 "-" "ua-a"
-2.2.2.2 - - [10/Jun/2026:10:00:01 +0000] "GET /browse HTTP/1.1" 200 1 "-" "ua-b"
-2.2.2.2 - - [10/Jun/2026:10:00:05 +0000] "GET /product/202 HTTP/1.1" 200 1 "-" "ua-b"
-3.3.3.3 - - [10/Jun/2026:10:00:02 +0000] "GET /product/101 HTTP/1.1" 200 1 "-" "ua-c"
-4.4.4.4 - - [10/Jun/2026:10:00:03 +0000] "GET /product/303 HTTP/1.1" 200 1 "-" "ua-d"
-`
-	sc, stats, err := FromAccessLogWithOptions([]byte(log), AccessLogOptions{
-		PromoteVariables:   true,
-		MaxVariableSamples: 2,
-	})
-	if err != nil {
-		t.Fatalf("FromAccessLogWithOptions: %v", err)
-	}
-
-	if got := sc.Templates["t_get_product_id"].Path; got != "/product/{{.product_id}}" {
-		t.Errorf("product template path = %q, want /product/{{.product_id}}", got)
-	}
-	if got := sc.Templates["t_get_product_id_reviews"].Path; got != "/product/{{.product_id}}/reviews" {
-		t.Errorf("reviews template path = %q, want /product/{{.product_id}}/reviews", got)
-	}
-	// Non-collapsed endpoints stay concrete.
-	if got := sc.Templates["t_get_browse"].Path; got != "/browse" {
-		t.Errorf("browse template path = %q, want /browse", got)
-	}
-
-	// Both templates share one pool under the product_id name; the pool keeps
-	// the hottest MaxVariableSamples values (101 observed 3x across both
-	// endpoints, then 202/303 once each — the lexicographic tie-break keeps
-	// 202).
-	if len(stats.Variables) != 1 {
-		t.Fatalf("stats.Variables = %+v, want exactly product_id", stats.Variables)
-	}
-	v := stats.Variables[0]
-	if v.Name != "product_id" {
-		t.Errorf("variable name = %q, want product_id", v.Name)
-	}
-	if len(v.Values) != 2 || v.Values[0] != "101" || v.Values[1] != "202" {
-		t.Errorf("variable values = %v, want [101 202]", v.Values)
-	}
-
-	// The promoted path is consistent with the load runtime's variable system:
-	// a value from the pool renders into a concrete request URL.
-	req, err := load.Render(sc.Templates["t_get_product_id"], "http://localhost:9000", domain.Credential{}, map[string]string{"product_id": v.Values[1]})
-	if err != nil {
-		t.Fatalf("Render(promoted template): %v", err)
-	}
-	if req.URL != "http://localhost:9000/product/202" {
-		t.Errorf("rendered URL = %q, want the pooled value substituted", req.URL)
-	}
-
-	// Promotion is opt-in: the default path stays concrete and pool-free.
-	scDefault, statsDefault, err := FromAccessLog([]byte(log))
-	if err != nil {
-		t.Fatalf("FromAccessLog: %v", err)
-	}
-	if got := scDefault.Templates["t_get_product_id"].Path; strings.Contains(got, "{") {
-		t.Errorf("default product path = %q, want a concrete observed path", got)
-	}
-	if len(statsDefault.Variables) != 0 {
-		t.Errorf("default stats.Variables = %+v, want none", statsDefault.Variables)
 	}
 }

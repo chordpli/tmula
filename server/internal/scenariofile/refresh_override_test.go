@@ -54,7 +54,7 @@ func TestExpandAuthLoginRefreshOverride(t *testing.T) {
 	if spec.CredentialPool.Strategy != domain.CredLogin {
 		t.Errorf("strategy = %q, want login", spec.CredentialPool.Strategy)
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("expanded login spec with refresh override failed validation: %v", err)
 	}
 }
@@ -116,7 +116,7 @@ auth:
 	if spec.LoginFlow.RefreshBody == "" {
 		t.Error("refresh body should carry the authored override body")
 	}
-	if err := spec.Validate(); err != nil {
+	if err := runnable(spec); err != nil {
 		t.Errorf("body-only refresh override failed validation: %v", err)
 	}
 }

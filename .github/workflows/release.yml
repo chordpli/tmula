@@ -1,7 +1,7 @@
 name: Release
 
-# Push a tag like v0.1.0 to publish prebuilt single binaries (web UI embedded)
-# for macOS and Linux (amd64 + arm64), which install.sh then downloads.
+# Push a tag like v0.1.0 to publish the single binary for macOS and Linux (amd64 and
+# arm64), which install.sh then downloads. The console inside it is committed.
 on:
   push:
     tags: ['v*']
@@ -15,35 +15,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
-
-      - name: Build and embed the web UI
-        run: |
-          cd web && npm ci && npm run build && cd ..
-          rm -rf server/internal/web/static/assets
-          cp -R web/dist/. server/internal/web/static/
+          go-version: '1.26'
+          check-latest: true # with the newest fixes of the standard library
 
       - name: Cross-compile
         run: |
           mkdir -p dist
-          version="${GITHUB_REF_NAME}"
           for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
             os="${target%/*}"; arch="${target#*/}"
             echo "building tmula_${os}_${arch}"
-            ( cd server && GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 \
-              go build -ldflags "-X main.version=${version}" \
-              -o "../dist/tmula_${os}_${arch}" ./cmd/tmula )
+            GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 \
+              go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
+              -o "dist/tmula_${os}_${arch}" ./server/cmd/tmula
           done
           ( cd dist && shasum -a 256 tmula_* > checksums.txt )
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
-          generate_release_notes: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes

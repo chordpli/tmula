@@ -2,130 +2,115 @@ package gate
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"sigs.k8s.io/yaml"
 
 	"github.com/chordpli/tmula/server/internal/domain"
-	"github.com/chordpli/tmula/server/internal/report"
 )
 
-// KnownIssue is one suppression entry in a known-issues YAML file. Every field
-// is required: category and evidenceRef pin which finding it matches (exact
-// match, same identity the diff uses), reason justifies the suppression, and
-// expires forces a re-triage date so no issue is silenced forever.
+// KnownIssue lets one problem pass until a date. Every field is required: without a
+// reason nobody can tell later whether it may go, and without a date it would never be
+// looked at again.
 type KnownIssue struct {
-	Category    string `json:"category"`
-	EvidenceRef string `json:"evidenceRef"`
-	Reason      string `json:"reason"`
-	// Expires is the last (UTC) day the suppression is valid, as YYYY-MM-DD.
+	Category domain.FindingCategory `json:"category"`
+	Where    string                 `json:"where"`
+	Reason   string                 `json:"reason"`
+	// Expires is the last day (UTC) on which it passes, as YYYY-MM-DD.
 	Expires string `json:"expires"`
-	// ExpiresAt is Expires parsed to midnight UTC; ParseKnownIssues fills it. A
-	// zero value reads as long expired, so a hand-built entry that skipped
-	// parsing fails safe (no suppression) instead of suppressing forever.
-	ExpiresAt time.Time `json:"-"`
+	until   time.Time
 }
 
-// expired reports whether the entry no longer suppresses at now. The expiry
-// day itself is still valid — a date-granular field must not flip mid-day
-// depending on when in the day CI happens to run — so the boundary is the
-// midnight (UTC) after ExpiresAt.
-func (k KnownIssue) expired(now time.Time) bool {
-	return !now.Before(k.ExpiresAt.AddDate(0, 0, 1))
-}
-
-// matches reports whether the entry suppresses the finding: an exact match on
-// the (category, evidenceRef) identity. No globbing — a suppression should be
-// as narrow as the finding it accepts.
-func (k KnownIssue) matches(f domain.Finding) bool {
-	return k.Category == string(f.Category) && k.EvidenceRef == f.EvidenceRef
-}
-
-// ParseKnownIssues parses a known-issues YAML document (a list of entries) and
-// validates every entry. It fails loud on any incomplete entry: a suppression
-// missing its identity would never match, missing its reason is unjustified,
-// and missing its expiry would silence an issue forever.
+// ParseKnownIssues reads a YAML list of known issues.
 func ParseKnownIssues(data []byte) ([]KnownIssue, error) {
 	var issues []KnownIssue
 	if err := yaml.UnmarshalStrict(data, &issues); err != nil {
-		return nil, fmt.Errorf("parse known issues: %w", err)
+		return nil, fmt.Errorf("known issues: %w", err)
 	}
 	for i := range issues {
 		ki := &issues[i]
+		missing := ""
 		switch {
 		case ki.Category == "":
-			return nil, fmt.Errorf("known issue [%d]: category is required", i)
-		case ki.EvidenceRef == "":
-			return nil, fmt.Errorf("known issue [%d]: evidenceRef is required", i)
+			missing = "category"
+		case ki.Where == "":
+			missing = "where"
 		case ki.Reason == "":
-			return nil, fmt.Errorf("known issue [%d]: reason is required", i)
+			missing = "reason"
 		case ki.Expires == "":
-			return nil, fmt.Errorf("known issue [%d]: expires is required (YYYY-MM-DD)", i)
+			missing = "expires"
 		}
-		t, err := time.ParseInLocation("2006-01-02", ki.Expires, time.UTC)
+		if missing != "" {
+			return nil, fmt.Errorf("known issue %d: %s is missing", i+1, missing)
+		}
+		if !ki.Category.Valid() {
+			return nil, fmt.Errorf("known issue %d: category is breaks, fails or limit, not %q", i+1, ki.Category)
+		}
+		day, err := time.ParseInLocation(time.DateOnly, ki.Expires, time.UTC)
 		if err != nil {
-			return nil, fmt.Errorf("known issue [%d]: expires %q is not YYYY-MM-DD", i, ki.Expires)
+			return nil, fmt.Errorf("known issue %d: expires is a day like 2027-01-31, not %q", i+1, ki.Expires)
 		}
-		ki.ExpiresAt = t
+		ki.until = day.AddDate(0, 0, 1)
 	}
 	return issues, nil
 }
 
-// Suppressed pairs a suppressed finding with the known issue that matched it,
-// so output can show what was silenced and why (reason, expiry).
-type Suppressed struct {
+func (k KnownIssue) expired(now time.Time) bool { return !now.Before(k.until) }
+
+// covers reports whether an entry lets a problem pass. Whoever knows that a step breaks
+// knows that it stumbles at times. The other way around it would let a step break of which
+// somebody only knew that it fails now and then.
+func (k KnownIssue) covers(f domain.Finding) bool {
+	return k.Where == f.Where && (k.Category == f.Category ||
+		k.Category == domain.FindingBreaks && f.Category == domain.FindingFails && couldBe(f, k.Category))
+}
+
+// Accepted is a finding that passes, and why.
+type Accepted struct {
 	Finding domain.Finding
 	Issue   KnownIssue
 }
 
-// Result is the gate's verdict on one run against a baseline. Only New fails
-// the gate; the other buckets exist so the output stays honest about what was
-// already broken (Persisting), what got fixed (Resolved), what was accepted
-// (Suppressed) and which suppressions need re-triage (Expired).
+// Result is what there is to decide on.
 type Result struct {
-	New        []domain.Finding
-	Resolved   []domain.Finding
-	Persisting []domain.Finding
-	Suppressed []Suppressed
-	// Expired lists every expired known issue, matched or not, so dead entries
-	// are flagged for cleanup rather than rotting in the file.
+	// Open are the findings nobody has accepted.
+	Open     []domain.Finding
+	Accepted []Accepted
+	// Expired are the known issues whose day has passed. They cover nothing any more and
+	// need a new decision.
 	Expired []KnownIssue
+	// Compared tells the open findings that an earlier run had from those it didn't. It
+	// is nil without an earlier run.
+	Compared *Comparison
 }
 
-// Evaluate classifies the current run's findings against the baseline run's
-// findings and the known-issues list, as of now. Suppression applies only to
-// the New bucket: persisting findings never fail the baseline gate, so
-// reclassifying them would only hide state, and an expired entry never
-// suppresses — its finding stays New and the entry is reported in Expired.
-func Evaluate(baseline, current []domain.Finding, known []KnownIssue, now time.Time) Result {
-	d := report.DiffAgainstBaseline(baseline, current)
-	res := Result{Resolved: d.Resolved, Persisting: d.Persisting}
-
-	var active []KnownIssue
-	for _, ki := range known {
-		if ki.expired(now) {
-			res.Expired = append(res.Expired, ki)
+// Check takes the known issues out of the findings of a run and compares the rest with
+// an earlier one, if there is one.
+func Check(now Run, before *Run, known []KnownIssue, at time.Time) Result {
+	var r Result
+	for _, k := range known {
+		if k.expired(at) {
+			r.Expired = append(r.Expired, k)
+		}
+	}
+	for _, f := range now.Findings {
+		i := slices.IndexFunc(known, func(k KnownIssue) bool { return !k.expired(at) && k.covers(f) })
+		if i < 0 {
+			r.Open = append(r.Open, f)
 			continue
 		}
-		active = append(active, ki)
+		r.Accepted = append(r.Accepted, Accepted{f, known[i]})
 	}
-
-	for _, f := range d.New {
-		if ki, ok := match(active, f); ok {
-			res.Suppressed = append(res.Suppressed, Suppressed{Finding: f, Issue: ki})
-			continue
+	if before != nil {
+		c := compare(*before, Run{Findings: r.Open, Verdict: now.Verdict})
+		// What has been accepted is still there, it only doesn't count.
+		stillThere := func(b domain.Finding) bool {
+			return slices.ContainsFunc(r.Accepted, func(a Accepted) bool { return sameTrouble(a.Finding, b) })
 		}
-		res.New = append(res.New, f)
+		c.Gone = slices.DeleteFunc(c.Gone, stillThere)
+		c.Untested = slices.DeleteFunc(c.Untested, func(u Unknown) bool { return stillThere(u.Finding) })
+		r.Compared = &c
 	}
-	return res
-}
-
-// match returns the first active known issue matching the finding.
-func match(active []KnownIssue, f domain.Finding) (KnownIssue, bool) {
-	for _, ki := range active {
-		if ki.matches(f) {
-			return ki, true
-		}
-	}
-	return KnownIssue{}, false
+	return r
 }

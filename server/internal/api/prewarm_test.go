@@ -82,23 +82,31 @@ func TestPrewarmBoundedFirstErrorAborts(t *testing.T) {
 	}
 }
 
-// TestLoginPrewarmParallelBounded drives the real login path: 24 per-user logins
-// prewarm through a fake IdP that records its max concurrent in-flight requests —
-// the burst must be parallel (fast) yet never wider than the run's rate-cap
-// concurrency, so the prewarm cannot load-test the IdP.
+// TestLoginPrewarmParallelBounded drives the real login path: 24 logins go out three at a
+// time, as many as the run may have under way, so that the prewarm is quick and still no load
+// test of the IdP. That one answers nobody before three have come. A clock would tell how
+// busy this computer is.
 func TestLoginPrewarmParallelBounded(t *testing.T) {
 	var mu sync.Mutex
 	inflight, maxInflight, logins := 0, 0, 0
+	came := make([]chan struct{}, 8) // each is closed once three more have come
+	for i := range came {
+		came[i] = make(chan struct{})
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		inflight++
-		if inflight > maxInflight {
-			maxInflight = inflight
-		}
-		logins++
+		maxInflight = max(maxInflight, inflight)
 		n := logins
+		if logins++; logins%3 == 0 {
+			close(came[n/3])
+		}
 		mu.Unlock()
-		time.Sleep(5 * time.Millisecond)
+		select {
+		case <-came[n/3]:
+		case <-r.Context().Done(): // whoever logged in has given up: they came one by one
+		}
+		time.Sleep(5 * time.Millisecond) // time enough for a fourth to come
 		mu.Lock()
 		inflight--
 		mu.Unlock()
@@ -127,32 +135,19 @@ func TestLoginPrewarmParallelBounded(t *testing.T) {
 			MaxSteps: 2,
 		},
 	}
-	s := NewServer(load.NewRESTAdapter(2 * time.Second))
-	la, err := s.loginAuthFor(spec, guardFor(t, srv.URL))
+	s := NewServer(load.NewRESTAdapter(20 * time.Second))
+	la, err := s.loginAuthFor(aRun(guardFor(t, srv.URL)), spec)
 	if err != nil {
 		t.Fatalf("loginAuthFor: %v", err)
 	}
-	start := time.Now()
 	if err := la.Prewarm(context.Background(), 24); err != nil {
 		t.Fatalf("Prewarm: %v", err)
 	}
-	elapsed := time.Since(start)
 
 	mu.Lock()
 	defer mu.Unlock()
-	if logins != 24 {
-		t.Errorf("logins = %d, want 24", logins)
-	}
-	if maxInflight > 3 {
-		t.Errorf("max in-flight = %d, want <= RateCap.MaxConcurrency (3) — the prewarm must not load-test the IdP", maxInflight)
-	}
-	if maxInflight < 2 {
-		t.Errorf("max in-flight = %d, want >= 2 (the prewarm must actually parallelize)", maxInflight)
-	}
-	// 24 sequential 5ms logins would be >= 120ms; the bounded burst should be
-	// well under (24/3 * 5ms = 40ms + overhead). Generous bound to avoid flakes.
-	if elapsed > 110*time.Millisecond {
-		t.Errorf("prewarm took %v, want parallel speedup (sequential would be >= 120ms)", elapsed)
+	if logins != 24 || maxInflight != 3 {
+		t.Errorf("%d logins, up to %d at a time, want 24 and 3", logins, maxInflight)
 	}
 }
 

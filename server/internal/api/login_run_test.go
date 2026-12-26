@@ -6,12 +6,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/chordpli/tmula/server/internal/domain"
-	"github.com/chordpli/tmula/server/internal/load"
 	"github.com/chordpli/tmula/server/internal/runspec"
 )
 
@@ -132,8 +130,7 @@ func TestClosedLoginRunAuthenticates(t *testing.T) {
 
 // TestClosedLoginRunRecoversMidRunExpiry forces every token to 401 after one use,
 // so each user's request expires and triggers a refresh-and-retry. The run must
-// still complete with no error-rate finding (the swallowed 401s are excused) and
-// every recovered request ultimately 200s.
+// still complete without a problem: every recovered request ultimately 200s.
 func TestClosedLoginRunRecoversMidRunExpiry(t *testing.T) {
 	sut, st := newLoginSUT(1) // a token 401s after a single use
 	defer sut.Close()
@@ -151,12 +148,8 @@ func TestClosedLoginRunRecoversMidRunExpiry(t *testing.T) {
 	if rep.Run.Status != domain.RunCompleted {
 		t.Fatalf("status = %q, want completed (reason %q)", rep.Run.Status, rep.Run.KillReason)
 	}
-	// No error-rate finding: the expired-then-refreshed 401s are excused, and the
-	// retries succeeded.
-	for _, f := range rep.Findings {
-		if f.Category == domain.FindingThreshold && f.EvidenceRef == "error-rate" {
-			t.Errorf("login refresh churn surfaced an error-rate finding: %+v", f)
-		}
+	if rep.Stats.Errors > 0 || len(rep.Findings) > 0 {
+		t.Errorf("the target is fine, but there are %d errors and it says %+v", rep.Stats.Errors, rep.Findings)
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -192,70 +185,6 @@ func TestOpenLoginRunAuthenticates(t *testing.T) {
 		if !strings.HasPrefix(tok, "tok-") {
 			t.Errorf("open session saw a non-minted token %q", tok)
 		}
-	}
-}
-
-// TestReproduceLoginIsRefreshFree pins invariant 7: reproduce a login finding must
-// re-acquire the token deterministically (a single login of the same index) and
-// must NOT perform a live mid-run refresh. We drive a run that yields a contract
-// finding, then reproduce it, and confirm the replay sent a minted token without
-// the refresh churn (the reproduce mints exactly one fresh login).
-func TestReproduceLoginIsRefreshFree(t *testing.T) {
-	// A SUT whose protected endpoint always 500s (contract finding) but whose login
-	// always succeeds, so the run produces a reproducible contract finding under a
-	// minted token.
-	var loginHits int64
-	mux := http.NewServeMux()
-	mux.HandleFunc("/login", func(w http.ResponseWriter, _ *http.Request) {
-		n := atomic.AddInt64(&loginHits, 1)
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "tok-" + itoa(int(n)), "user": "principal"})
-	})
-	mux.HandleFunc("/a", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
-	sut := httptest.NewServer(mux)
-	defer sut.Close()
-
-	spec := specLogin(sut.URL, 5, "")
-	srv := NewServer(load.NewRESTAdapter(2 * time.Second))
-	id, err := srv.CreateExperiment(spec)
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	runID, err := srv.StartRun(id)
-	if err != nil {
-		t.Fatalf("start: %v", err)
-	}
-	waitTerminal(t, srv, runID, 5*time.Second)
-
-	rep, _ := srv.Report(runID)
-	if rep.Run.Status != domain.RunCompleted {
-		t.Fatalf("run status = %q (reason %q), want completed", rep.Run.Status, rep.Run.KillReason)
-	}
-	var contract *domain.Finding
-	for i := range rep.Findings {
-		if rep.Findings[i].Category == domain.FindingContract {
-			contract = &rep.Findings[i]
-			break
-		}
-	}
-	if contract == nil {
-		t.Fatalf("expected a contract finding from the 500ing endpoint, got %+v", rep.Findings)
-	}
-
-	before := atomic.LoadInt64(&loginHits)
-	res, err := srv.ReproduceFinding(t.Context(), runID, ReproduceRequest{Category: contract.Category, EvidenceRef: contract.EvidenceRef, Attempts: 2})
-	if err != nil {
-		t.Fatalf("reproduce: %v", err)
-	}
-	after := atomic.LoadInt64(&loginHits)
-	// Reproduce re-acquires the token: at least one login, but a bounded number —
-	// crucially NOT a refresh loop. The 500 endpoint never 401s, so no refresh is
-	// ever triggered during the replay (refresh-free).
-	if after == before {
-		t.Error("reproduce never re-acquired a login token (expected a deterministic re-acquire)")
-	}
-	if res.Reproduced == 0 {
-		t.Error("the contract finding did not reproduce under the minted token")
 	}
 }
 
@@ -405,97 +334,11 @@ func TestMultiUserLoginWrapsAround(t *testing.T) {
 	}
 }
 
-// TestReproduceMultiUserLoginDeterministic pins that reproducing a finding from a
-// multi-user login run re-logs-in as the SAME account the evidence session ran as:
-// the entries flow through loginAuthFor on both the run and reproduce paths, so VU i
-// re-acquires row i%N deterministically.
-func TestReproduceMultiUserLoginDeterministic(t *testing.T) {
-	// The protected endpoint always 500s (a reproducible contract finding) while the
-	// login encodes the account, so the replay can be checked to log in as that
-	// account.
-	st := &loginSUT{uses: map[string]int{}}
-	mux := http.NewServeMux()
-	var loginBodies []string
-	var bodiesMu sync.Mutex
-	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			U string `json:"u"`
-			P string `json:"p"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		bodiesMu.Lock()
-		loginBodies = append(loginBodies, body.U+":"+body.P)
-		bodiesMu.Unlock()
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "tok-" + body.U, "user": body.U})
-	})
-	mux.HandleFunc("/a", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
-	sut := httptest.NewServer(mux)
-	defer sut.Close()
-	_ = st
-
-	rows := []domain.Credential{
-		{Subject: "alice", Secret: "pw-a"},
-		{Subject: "bob", Secret: "pw-b"},
-		{Subject: "carol", Secret: "pw-c"},
-	}
-	spec := specMultiUserLogin(sut.URL, 3, rows)
-	srv := NewServer(load.NewRESTAdapter(2 * time.Second))
-	id, err := srv.CreateExperiment(spec)
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	runID, err := srv.StartRun(id)
-	if err != nil {
-		t.Fatalf("start: %v", err)
-	}
-	waitTerminal(t, srv, runID, 5*time.Second)
-	rep, _ := srv.Report(runID)
-	if rep.Run.Status != domain.RunCompleted {
-		t.Fatalf("run status = %q (reason %q), want completed", rep.Run.Status, rep.Run.KillReason)
-	}
-	var contract *domain.Finding
-	for i := range rep.Findings {
-		if rep.Findings[i].Category == domain.FindingContract {
-			contract = &rep.Findings[i]
-			break
-		}
-	}
-	if contract == nil {
-		t.Fatalf("expected a contract finding, got %+v", rep.Findings)
-	}
-
-	bodiesMu.Lock()
-	loginBodies = nil
-	bodiesMu.Unlock()
-	res, err := srv.ReproduceFinding(t.Context(), runID, ReproduceRequest{Category: contract.Category, EvidenceRef: contract.EvidenceRef, Attempts: 1})
-	if err != nil {
-		t.Fatalf("reproduce: %v", err)
-	}
-	if res.Reproduced == 0 {
-		t.Error("the contract finding did not reproduce")
-	}
-	bodiesMu.Lock()
-	defer bodiesMu.Unlock()
-	if len(loginBodies) == 0 {
-		t.Fatal("reproduce never re-logged-in")
-	}
-	// Every re-login during reproduce used one of the pool rows (a valid account),
-	// proving the entries flow through the reproduce path's loginAuthFor too. The
-	// exact row is the deterministic i%N of the replayed session.
-	valid := map[string]bool{"alice:pw-a": true, "bob:pw-b": true, "carol:pw-c": true}
-	for _, b := range loginBodies {
-		if !valid[b] {
-			t.Errorf("reproduce logged in with %q, not one of the pool rows (entries did not reach reproduce)", b)
-		}
-	}
-}
-
 func waitTerminal(t *testing.T, srv *Server, runID domain.ID, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for {
-		rep, ok := srv.Report(runID)
+		rep, ok := srv.reportFor(runID)
 		if ok {
 			switch rep.Run.Status {
 			case domain.RunCompleted, domain.RunFailed, domain.RunKilled:

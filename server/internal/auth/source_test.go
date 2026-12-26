@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -304,7 +305,7 @@ func TestParseReaderMatchesParse(t *testing.T) {
 				t.Fatalf("rows = %d, want %d", len(got), len(want))
 			}
 			for i := range want {
-				if got[i] != want[i] {
+				if !reflect.DeepEqual(got[i], want[i]) {
 					t.Errorf("row %d = %+v, want %+v", i, got[i], want[i])
 				}
 			}
@@ -449,7 +450,7 @@ func TestGeneratorSourceMaterializes(t *testing.T) {
 		t.Fatalf("rows = %d, want %d", len(got), len(want))
 	}
 	for i := range want {
-		if got[i] != want[i] {
+		if !reflect.DeepEqual(got[i], want[i]) {
 			t.Errorf("row %d = %+v, want %+v", i, got[i], want[i])
 		}
 	}
@@ -526,7 +527,7 @@ func TestGeneratorSourceErrorsAreLabelledUsersPattern(t *testing.T) {
 	if !strings.Contains(lErr.Error(), "usersPattern credential 0: render secret") {
 		t.Errorf("render error should name the usersPattern credential and field, got %q", lErr.Error())
 	}
-	if !strings.Contains(lErr.Error(), "only {{.userIndex}} is available in usersPattern templates") {
+	if !strings.Contains(lErr.Error(), "know only {{.userIndex}}, which counts from 0") {
 		t.Errorf("render error should append the available-vocabulary hint, got %q", lErr.Error())
 	}
 }

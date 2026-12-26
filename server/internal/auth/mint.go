@@ -18,7 +18,7 @@ import (
 // instantly: render the claims template for the index, stamp iat/exp (and an
 // optional nbf), sign a compact JWS (jws.go, standard library only), and hand back
 // a Credential{Subject, Secret}. Acquire is deterministic per index for a fixed
-// clock, so a reproduce replays the same principal with no extra wiring.
+// clock, so a visit that is walked again gets the same principal.
 
 // nowFunc is the clock the provider stamps iat/exp from. It is injected so a test
 // can fix time and assert exp = now+ttl; the run path passes time.Now.
@@ -75,9 +75,9 @@ func NewMintProvider(spec domain.MintSpec, key []byte, now nowFunc) (*MintProvid
 // Acquire mints a signed JWT for userIndex: render the subject and claims for the
 // index, stamp iat/exp (and an optional nbf when a leeway is set), and sign a compact
 // JWS. The returned Credential carries the rendered subject (non-sensitive, recorded
-// for evidence) and the signed token as Secret (json:"-"). It is deterministic for a
-// fixed clock — Acquire(i) signs the same bytes every call — so a reproduce replays
-// the same principal.
+// with the results) and the signed token as Secret (json:"-"). It is deterministic for
+// a fixed clock — Acquire(i) signs the same bytes every call — so a visit that is walked
+// again gets the same principal.
 func (p *MintProvider) Acquire(_ context.Context, userIndex int) (domain.Credential, error) {
 	if userIndex < 0 {
 		return domain.Credential{}, fmt.Errorf("auth: mint negative user index %d", userIndex)

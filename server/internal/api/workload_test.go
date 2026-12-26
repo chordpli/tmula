@@ -141,31 +141,3 @@ func TestOpenModelRejectsInvalidWorkload(t *testing.T) {
 	}
 	resp.Body.Close()
 }
-
-func TestCapacityEndpoint(t *testing.T) {
-	cp, closeCP := newCP(t)
-	defer closeCP()
-
-	resp, err := http.Get(cp.URL + "/capacity?totalUsers=1000000&windowSeconds=3600&avgSessionSeconds=60&perWorkerCap=2000")
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("capacity: %v status=%v", err, resp.StatusCode)
-	}
-	var plan struct {
-		ArrivalPerSec   float64 `json:"arrivalPerSec"`
-		PeakConcurrency int     `json:"peakConcurrency"`
-		WorkersNeeded   int     `json:"workersNeeded"`
-	}
-	decode(t, resp, &plan)
-	if plan.PeakConcurrency < 16000 || plan.PeakConcurrency > 17000 {
-		t.Errorf("peak concurrency = %d, want ~16,667", plan.PeakConcurrency)
-	}
-	if plan.WorkersNeeded != 9 {
-		t.Errorf("workers needed = %d, want 9", plan.WorkersNeeded)
-	}
-
-	bad, _ := http.Get(cp.URL + "/capacity?totalUsers=0")
-	if bad.StatusCode != http.StatusBadRequest {
-		t.Errorf("missing params should be 400, got %d", bad.StatusCode)
-	}
-	bad.Body.Close()
-}

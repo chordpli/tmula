@@ -62,31 +62,31 @@ message ShardResult {
   double latency_ms = 4;
   // error_class names the failure class (empty on success).
   string error_class = 5;
+  // more is how many redirects it took, each of which is one more request to the server.
+  int32 more = 6;
 }
 
-// ShardSummary is a worker's compact aggregate of its entire shard: running
-// counters, observed status codes, finding-signal tallies, and a serialized
-// latency histogram in the package's fixed bucket layout. It is mergeable — the
-// master sums the counters and maps and folds the histograms — so run-wide stats
-// (including percentiles) are recovered without the master seeing any individual
-// request.
+// ShardSummary is what a worker counted while it played its shard: totals, the
+// status codes, and the latencies as a histogram. The master adds up those of all
+// workers, so it knows the numbers of the whole run without ever seeing a request.
 message ShardSummary {
-  // total, errors and timeouts are run-wide request counters.
+  // total, errors and timeouts count the requests of the shard.
   int64 total = 1;
   int64 errors = 2;
   int64 timeouts = 3;
   // status_counts tallies observed HTTP status codes (status code -> count).
   map<int32, int64> status_counts = 4;
-  // finding_counts tallies finding-category signals (category string -> count),
-  // e.g. "contract" or "availability"; the master turns non-zero tallies into
-  // run-wide findings.
-  map<string, int64> finding_counts = 5;
+  reserved 5;
+  reserved "finding_counts";
   // hist_buckets is the latency histogram's bucket counts in the fixed layout
   // every Histogram shares, so the master merges by element-wise addition.
   repeated uint64 hist_buckets = 6;
   // hist_max is the exact maximum latency (ms) the worker observed, tracked
   // alongside the (lossy) buckets.
   double hist_max = 7;
+  // not_sent counts the requests the worker could not send, for want of ports or
+  // open files. They are in none of the numbers above.
+  int64 not_sent = 8;
 }
 
 // PingRequest carries an optional caller-chosen nonce echoed back in the reply.

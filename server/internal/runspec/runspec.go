@@ -12,7 +12,6 @@ import (
 	"github.com/chordpli/tmula/server/internal/auth"
 	"github.com/chordpli/tmula/server/internal/domain"
 	"github.com/chordpli/tmula/server/internal/load"
-	"github.com/chordpli/tmula/server/internal/obs"
 )
 
 // RunSpec is a self-contained experiment definition: everything needed to run.
@@ -39,10 +38,9 @@ type RunSpec struct {
 	Workers []string `json:"workers,omitempty"`
 
 	// AggregateWorkers makes a distributed run aggregate on the workers: each
-	// worker folds its whole shard into a compact summary and the master merges
-	// those, instead of streaming every request. It trades per-endpoint and
-	// run-length finding fidelity for bounded network + memory at huge request
-	// volumes. Ignored unless Workers is set.
+	// worker adds up its whole shard and the master merges the totals, instead of
+	// streaming every request. That costs the same however many requests there are, but
+	// nobody can tell afterwards which step went wrong. Ignored unless Workers is set.
 	AggregateWorkers bool `json:"aggregateWorkers,omitempty"`
 
 	// Workload selects the user-generation model. Nil or a closed model runs a
@@ -50,15 +48,21 @@ type RunSpec struct {
 	// arrival rate over time so concurrency emerges organically.
 	Workload *domain.WorkloadModel `json:"workload,omitempty"`
 
+	// Probe, when set, plays the run in three phases — one visitor alone, a
+	// climbing crowd, the failed visits again alone — which is what tells load from
+	// a bug (see domain.Probe). Without an explicit Workload the crowd is derived
+	// from it. Only runs that execute in this process can be probed.
+	Probe *domain.Probe `json:"probe,omitempty"`
+
+	// Skip lists steps to leave out of the journey. Visitors go straight on to
+	// whatever came after them, so one step that cannot be tested (a payment
+	// provider, a missing request body) does not hide the rest.
+	Skip []domain.ID `json:"skip,omitempty"`
+
 	// Segments is the persona mix for an open run: weighted behavioral profiles
 	// (entry node, step bound, think time) the arrivals are drawn from. It only
 	// applies to the open model; the closed path ignores it.
 	Segments []domain.Segment `json:"segments,omitempty"`
-
-	// Trace opts a small run (<= traceMaxUsers) into live per-request event
-	// streaming for the traffic graph (GET /runs/{id}/trace). Larger runs ignore
-	// it — it is an inspect view, not a millions-scale feature.
-	Trace bool `json:"trace,omitempty"`
 
 	// Metrics, when set, opts the run into server-side metric correlation: after
 	// the run finishes the named PromQL queries are fetched from Prometheus over
@@ -68,13 +72,9 @@ type RunSpec struct {
 	// like every other host the engine reaches.
 	Metrics *domain.MetricsSource `json:"metrics,omitempty"`
 
-	// Findings, when set, tunes how the run's observations are classified into
-	// findings: the error-rate threshold, the (otherwise disabled) p95 latency
-	// gate, and the consecutive-failure streak that flags availability. A nil
-	// block — and any zero field within it — keeps the long-standing defaults
-	// (see obs.DefaultClassifyConfig), so existing specs classify exactly as
-	// before.
-	Findings *obs.FindingConfig `json:"findings,omitempty"`
+	// Limits, when set, are what the run may not exceed. Going over one is a problem of
+	// its own, whether or not a step broke.
+	Limits *domain.Limits `json:"limits,omitempty"`
 
 	// CredentialPool, when set, authenticates the run: each virtual user (closed)
 	// or session (open) is assigned a credential by index from the pool, so the
@@ -94,16 +94,6 @@ type RunSpec struct {
 	// orchestrator compiles it (above the load runner) into the login transport;
 	// runspec stays a leaf and only carries the declarative domain types.
 	LoginFlow *LoginFlowSpec `json:"loginFlow,omitempty"`
-
-	// SuggestedSignup is the declarative signup flow the importer derived from a
-	// register/signup operation, offered to the UI as a "create test accounts"
-	// suggestion that is INDEPENDENT of the primary CredentialPool (a login pool can
-	// be the primary auth while a signup is suggested separately). It is advisory
-	// only: the run path never reads it (a bootstrap-signup run carries its flow on
-	// the pool's SignupFlow instead), so it is not validated and never affects a run.
-	// Nil when the imported spec named no register operation. It carries no secret —
-	// the token is captured at run time from the live signup response.
-	SuggestedSignup *domain.SignupFlow `json:"suggestedSignup,omitempty"`
 
 	// AuthAdvisories are import-time hints about the document's auth the importer
 	// could not act on (managed-IdP mint footgun, openIdConnect discovery pointer),
@@ -220,6 +210,11 @@ func (r RunSpec) Validate() error {
 		if err := validateTemplatePath(t.Path); err != nil {
 			return fmt.Errorf("api: template %q path %q: %w", id, t.Path, err)
 		}
+		for path := range t.Seen {
+			if err := validateTemplatePath(path); err != nil {
+				return fmt.Errorf("api: template %q seen path %q: %w", id, path, err)
+			}
+		}
 	}
 	if r.Start == "" {
 		return fmt.Errorf("api: start node is required")
@@ -227,6 +222,17 @@ func (r RunSpec) Validate() error {
 	if r.Workload != nil {
 		if err := r.Workload.Validate(); err != nil {
 			return err
+		}
+	}
+	if r.Probe != nil {
+		if err := r.Probe.Validate(); err != nil {
+			return err
+		}
+		if len(r.Workers) > 0 || r.AggregateWorkers {
+			return fmt.Errorf("api: a probe compares one visitor with a crowd, which needs both to run in one process; remove the workers or the probe")
+		}
+		if !r.IsOpen() {
+			return fmt.Errorf("api: a probe needs visitors arriving over time (the open workload model)")
 		}
 	}
 	// The open model generates its own sessions from the arrival rate, so it
@@ -262,7 +268,7 @@ func (r RunSpec) Validate() error {
 	if err := r.validateCredentialPool(); err != nil {
 		return err
 	}
-	if err := r.Findings.Validate(); err != nil {
+	if err := r.Limits.Validate(); err != nil {
 		return fmt.Errorf("api: %w", err)
 	}
 	if r.Metrics != nil {
@@ -273,99 +279,69 @@ func (r RunSpec) Validate() error {
 	return nil
 }
 
-// validateCredentialPool checks an optional credential pool is usable on this
-// path. A nil pool is fine (the run is unauthenticated). The domain validation
-// rejects an unknown strategy, an empty "pool" strategy, and an inline-vs-source
-// conflict; on top of that the run path applies the D1 distributed-auth split.
-//
-// The reject/allow-with-workers decision is CENTRALIZED in authmatrix.go (the D1
-// split contract, the per-strategy WorkerRejection table, and the
-// reproduce-fidelity rationale live there). This function is the small amount of
-// spec-shaped glue around that table: the source carve-out and the two in-process
-// requirement gates (bootstrap's SignupFlow + teardown-or-keep, login's flow).
+// validateCredentialPool checks that the visitors can get their logins where the run is
+// sent from.
 func (r RunSpec) validateCredentialPool() error {
 	if r.CredentialPool == nil {
 		return nil
 	}
-	if err := r.CredentialPool.Validate(); err != nil {
+	p := *r.CredentialPool
+	if err := p.Validate(); err != nil {
 		return fmt.Errorf("api: %w", err)
 	}
-	hasWorkers := len(r.Workers) > 0 || r.AggregateWorkers
-	if r.CredentialPool.Source != nil {
-		// Distributed carve-out: a source pool fanned out across workers ships only
-		// a reference; each worker resolves it locally and assigns by global index.
-		// Domain Validate guarantees a Source only ever rides a CredPool (login and
-		// bootstrap reject it), and the ref's shape (exactly one of file/env, known
-		// format) is already validated, so a present source here is always a usable
-		// distributed pool reference.
-		if hasWorkers {
-			return nil
+	switch p.Strategy {
+	case domain.CredBootstrapSignup:
+		if p.SignupFlow == nil {
+			return fmt.Errorf("api: the %q strategy needs a signupFlow that says how to make an account", p.Strategy)
 		}
-		// Source without workers: the single-node path must arrive pre-resolved.
-		// The CLI resolves auth.source into entries at scenariofile.Expand time, so
-		// the server never reads a client-chosen path off the wire.
-		return fmt.Errorf("api: credential source must be resolved before running (the CLI resolves it at expand time; a distributed run with workers ships the reference instead)")
-	}
-	// In-process requirement gates run BEFORE the worker rejection so a missing
-	// signupFlow / loginFlow surfaces its specific reason even for a workers spec.
-	if r.CredentialPool.Strategy == domain.CredBootstrapSignup {
-		// A bootstrap-signup pool provisions one real account per virtual user up
-		// front (the orchestrator compiles its SignupFlow and prewarms it). Two gates
-		// apply on the IN-PROCESS path:
-		//
-		//   1. It must carry a declarative SignupFlow — the legacy bare BootstrapFlowID
-		//      is not runnable (nothing to compile and walk).
-		//   2. GATING SAFETY: it must either declare a teardown journey OR opt out with
-		//      KeepAccounts. A bootstrap run with no teardown and no keep-accounts is
-		//      refused, so a load test never strands thousands of real accounts.
-		if r.CredentialPool.SignupFlow == nil {
-			return fmt.Errorf("api: the %q strategy needs a signupFlow describing how to provision an account", domain.CredBootstrapSignup)
+		if !p.SignupFlow.HasTeardown() && !p.KeepAccounts {
+			return domain.Tell(
+				"the accounts made for the test have to be deleted afterwards: say how under auth.signup.teardown, or add --keep-accounts to leave them there",
+				"시험하려고 만든 계정은 끝나고 지워야 해요. auth.signup.teardown에 지우는 방법을 적거나, 그대로 두려면 --keep-accounts를 붙이세요")
 		}
-		if !r.CredentialPool.SignupFlow.HasTeardown() && !r.CredentialPool.KeepAccounts {
-			return fmt.Errorf("api: the %q strategy provisions real accounts and must deprovision them: declare a teardown flow, or pass --keep-accounts to leave them in place", domain.CredBootstrapSignup)
-		}
-	}
-	if r.CredentialPool.Strategy == domain.CredLogin {
-		// A login pool mints tokens by walking a standalone login flow, so the spec
-		// must carry that flow (the orchestrator compiles it into the login
-		// transport). Reject a login pool with no — or a malformed — login flow.
+	case domain.CredLogin:
 		if r.LoginFlow == nil {
-			return fmt.Errorf("api: the %q strategy needs a loginFlow describing how to mint a token", domain.CredLogin)
+			return fmt.Errorf("api: the %q strategy needs a loginFlow that says how to log in", p.Strategy)
 		}
 		if err := r.LoginFlow.Validate(); err != nil {
 			return fmt.Errorf("api: %w", err)
 		}
 	}
-	// Distributed carve-out for a reference-only strategy (mint): it fans out by
-	// shipping only a key REFERENCE the worker resolves locally, so it is allowed
-	// with workers exactly like a source pool. authmatrix.go is the single source of
-	// truth for which strategies this covers.
-	if hasWorkers && allowsWorkers(r.CredentialPool.Strategy) {
-		return nil
+	if len(r.Workers) > 0 || r.AggregateWorkers {
+		return spreadable(p)
 	}
-	// No distributable reference and workers requested: reject per the strategy's
-	// centralized rule (authmatrix.go). This rejection is load-bearing for reproduce
-	// fidelity — change the table there, in lockstep with the characterization test.
-	if hasWorkers {
-		return fmt.Errorf("%s", workerRejectionFor(r.CredentialPool.Strategy))
+	if p.Source != nil {
+		// The command line reads the file or the variable itself before it gets here. An
+		// engine that did so would hand out its secrets to whoever names them.
+		return domain.Tell(
+			"this engine sends from one machine only, and it does not read a file or a variable that somebody else names (auth.source). Run the scenario without --engine",
+			"이 엔진은 한 대에서만 보내고, 남이 적어 보낸 파일이나 환경 변수(auth.source)는 읽지 않아요. --engine 없이 실행하세요")
 	}
 	return nil
 }
 
+// spreadable says why the visitors of a run with logins cannot be sent from several
+// machines, nil if they can. The network between them only sees what is no secret: the
+// name of a file or a variable with tokens (auth.source) or with the key to sign them
+// (auth.mint). Every machine has to have it, and looks it up for itself.
+func spreadable(p domain.CredentialPool) error {
+	switch {
+	case p.Source != nil || p.Strategy == domain.CredMint:
+		return nil
+	case p.Strategy == domain.CredPool:
+		return domain.Tell(
+			"only this machine knows the tokens, so the visitors cannot be sent from several. Put the tokens into a file or a variable that every machine has, and name it under auth.source",
+			"토큰을 이 컴퓨터만 알고 있어서 여러 컴퓨터에서 나눠 보낼 수 없어요. 모든 컴퓨터에 있는 파일이나 환경 변수에 토큰을 넣고 auth.source에 그 이름을 적으세요")
+	}
+	return domain.Tell(
+		"visitors who have to get a login first cannot be sent from several machines yet. Send them from one, or give them tokens with auth.source or auth.mint",
+		"로그인 정보를 먼저 받아야 하는 방문자는 아직 여러 컴퓨터에서 나눠 보낼 수 없어요. 한 대에서 보내거나, auth.source나 auth.mint로 토큰을 주세요")
+}
+
 // CredentialProvider builds the auth provider for an IN-PROCESS run from its
 // credential pool, or returns (nil, nil) when the run is unauthenticated. Validate
-// has already confirmed the pool is a usable "pool" strategy with resolved entries
-// (an unresolved source is rejected without workers, and the distributed path
-// below never calls this).
-//
-// IN-PROCESS ONLY: the distributed path does NOT call CredentialProvider — it
-// copies the pool's reference-only source into the shard spec (shardSpecFor) and
-// each worker resolves it locally. A source pool therefore only ever reaches a
-// distributed run, so it never arrives here (Validate rejects source + no workers
-// on the in-process path). The reproduce path rebuilds a distributed-auth run's
-// provider directly from the source (sessionUser/sourceProviderFor in
-// reproduce.go), keyed by the same global index the shards used. See
-// validateCredentialPool for the full D1 split invariant.
+// has already confirmed that the pool holds its entries by now. A run that is spread
+// over several machines never gets here: see spreadable.
 func (r RunSpec) CredentialProvider() (auth.Provider, error) {
 	if r.CredentialPool == nil {
 		return nil, nil
@@ -391,8 +367,8 @@ func (r RunSpec) CredentialProvider() (auth.Provider, error) {
 	// key is resolved IN-PROCESS from the pool's non-secret key reference (env var read
 	// verbatim, or a file confined under the process working directory) and handed to
 	// the provider — only the reference ever crossed the wire, never the key (AD-011).
-	// Acquire is then a pure, deterministic function of the user index, so the open,
-	// closed and reproduce paths all build the same provider with no extra wiring.
+	// Acquire is then a pure, deterministic function of the user index, so every path
+	// builds the same provider with no extra wiring.
 	if r.CredentialPool.Strategy == domain.CredMint {
 		if r.CredentialPool.Mint == nil {
 			return nil, fmt.Errorf("api: a mint credential pool has no mint spec")

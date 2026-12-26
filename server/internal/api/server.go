@@ -8,14 +8,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/chordpli/tmula/server/internal/domain"
 	"github.com/chordpli/tmula/server/internal/load"
-	"github.com/chordpli/tmula/server/internal/mask"
 	"github.com/chordpli/tmula/server/internal/obs"
 	"github.com/chordpli/tmula/server/internal/runspec"
 	"github.com/chordpli/tmula/server/internal/safety"
@@ -38,15 +40,6 @@ type Server struct {
 	runs    map[domain.ID]*runState
 	store   store.Store
 	adapter load.Adapter
-	masker  *mask.Masker
-	// annotateMu serializes the store read-modify-write in annotateRootCause.
-	// Without it, two concurrent reproduce calls for different findings of the
-	// same run could both read the finding list, each stamp only its own finding,
-	// and the later SaveFindings would overwrite the first call's update — a
-	// lost-update that silently drops one RootCauseClass from the system of
-	// record. This lock is intentionally separate from mu and rs.mu so it does
-	// not block unrelated store or run-state operations.
-	annotateMu sync.Mutex
 	// shareReg owns the share-token bookkeeping behind its own mutex, decoupled
 	// from s.mu (which guards run state). Share access was already localized and
 	// never shared a critical section with run state, so this is behavior-preserving.
@@ -55,22 +48,18 @@ type Server struct {
 	// the oldest terminal runs first.
 	runOrder       []domain.ID
 	defaultWorkers []string
-	// credentialRoot is the directory a file-backed credential source is resolved
-	// under when the reproduce path rebuilds a distributed-auth run's source pool
-	// server-side. It is the same operator-asserted location the workers read, so
-	// the reproduce principal matches the shard's. Empty falls back to the engine's
-	// working directory (FileSource's "." fallback).
-	credentialRoot string
-	// importFn, when set (WithImporter), converts an uploaded OpenAPI/HAR spec into
-	// a RunSpec for POST /import. Injected so the api package avoids the
+	// importFn, when set (WithImporter), turns an uploaded log, OpenAPI document or HAR
+	// recording into a RunSpec for POST /import. Injected so the api package avoids the
 	// importer/scenariofile import cycle (both depend on api).
 	importFn ImportFunc
-	// importStatsFn, when set (WithImporterStats), is preferred over importFn and
-	// additionally returns import coverage stats surfaced in the /import response.
-	importStatsFn ImportStatsFunc
-	seq           atomic.Int64
-	now           func() time.Time
-	mux           *http.ServeMux
+	// demoFn, when set (WithDemo), starts the built-in shop for POST /demo.
+	demoFn DemoFunc
+	// allowedHosts are the names the console may be opened under besides localhost
+	// and IP addresses (WithAllowedHosts).
+	allowedHosts []string
+	seq          atomic.Int64
+	now          func() time.Time
+	mux          *http.ServeMux
 	// allowExec is the operator opt-in for the exec credential strategy (WithAllowExec).
 	// It defaults to false: an exec run — which executes an arbitrary local command per
 	// virtual user — is REJECTED at StartRun unless the operator explicitly enabled it,
@@ -97,15 +86,6 @@ type Option func(*Server)
 // be launched pointing at a fixed worker pool; per-experiment Workers always win.
 func WithDefaultWorkers(addrs []string) Option {
 	return func(s *Server) { s.defaultWorkers = addrs }
-}
-
-// WithCredentialRoot sets the directory a file-backed credential source is
-// resolved under when the reproduce path rebuilds a distributed-auth run's
-// source pool server-side. It must be the same operator-asserted location the
-// workers read so the reproduce principal matches the shard's. Empty uses the
-// engine's working directory.
-func WithCredentialRoot(root string) Option {
-	return func(s *Server) { s.credentialRoot = root }
 }
 
 // WithStore sets the persistence backend (system of record) for finalized runs.
@@ -141,7 +121,6 @@ func NewServer(adapter load.Adapter, opts ...Option) *Server {
 		runs:    make(map[domain.ID]*runState),
 		store:   store.NewMemStore(),
 		adapter: adapter,
-		masker:  mask.New(mask.Config{}),
 		now:     time.Now,
 		mux:     http.NewServeMux(),
 	}
@@ -157,7 +136,7 @@ func NewServer(adapter load.Adapter, opts ...Option) *Server {
 }
 
 // Handler exposes the control-plane routes.
-func (s *Server) Handler() http.Handler { return s.mux }
+func (s *Server) Handler() http.Handler { return s.guardBrowser(s.mux) }
 
 // maxRequestBytes bounds decoded request bodies so a huge/streaming POST cannot
 // exhaust memory.
@@ -174,21 +153,32 @@ const maxLocalPoolUsers = 1_000_000
 
 // Shutdown cancels every in-flight run and waits for their goroutines to drain,
 // or until ctx is done. Call it during graceful shutdown so background runs are
-// not abandoned.
-func (s *Server) Shutdown(ctx context.Context) error {
+// not abandoned. A run that deletes the test accounts it has made gets all the time that
+// takes, because nobody else knows them. tidying, which may be nil, hears that there is one.
+func (s *Server) Shutdown(ctx context.Context, tidying func()) error {
 	s.mu.Lock()
-	dones := make([]<-chan struct{}, 0, len(s.runs))
+	var going []*runState
 	for _, rs := range s.runs {
+		rs.guard.Kill("tmula is closing")
 		rs.cancel()
-		dones = append(dones, rs.done)
+		if rs.going() {
+			going = append(going, rs)
+		}
 	}
 	s.mu.Unlock()
-	for _, d := range dones {
+	for _, rs := range going {
 		select {
-		case <-d:
+		case <-rs.done:
+			continue
 		case <-ctx.Done():
+		}
+		if !rs.tidies {
 			return ctx.Err()
 		}
+		if tidying != nil {
+			tidying()
+		}
+		<-rs.done // the last sign-ups time out, and runTeardown has an end of its own
 	}
 	return nil
 }
@@ -197,21 +187,18 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /experiments", s.createExperiment)
 	s.mux.HandleFunc("GET /experiments/{id}", s.getExperiment)
 	s.mux.HandleFunc("POST /experiments/{id}/run", s.runExperiment)
+	s.mux.HandleFunc("GET /runs", s.listRuns)
+	s.mux.HandleFunc("GET /runs/{id}/spec", s.getRunSpec)
 	s.mux.HandleFunc("POST /runs/{id}/kill", s.killRun)
 	s.mux.HandleFunc("GET /runs/{id}/report", s.getReport)
 	s.mux.HandleFunc("GET /runs/{id}/report.html", s.getReportHTML)
-	s.mux.HandleFunc("GET /runs/compare", s.compareRuns)
 	s.mux.HandleFunc("GET /runs/{id}/stream", s.streamRun)
-	s.mux.HandleFunc("GET /runs/{id}/trace", s.streamTrace)
-	s.mux.HandleFunc("GET /runs/{id}/heatmap", s.streamHeatmap)
-	s.mux.HandleFunc("GET /runs/{id}/latency-heatmap", s.streamLatencyHeatmap)
-	s.mux.HandleFunc("POST /runs/{id}/reproduce", s.reproduceFinding)
 	s.mux.HandleFunc("POST /runs/{id}/share", s.createShare)
 	s.mux.HandleFunc("GET /reports/shared/{token}", s.getSharedReport)
-	s.mux.HandleFunc("GET /capacity", s.getCapacity)
 	s.mux.HandleFunc("POST /import", s.handleImport)
-	s.mux.HandleFunc("POST /auth/preflight", s.authPreflight)
-	s.mux.HandleFunc("POST /auth/discover", s.authDiscover)
+	s.mux.HandleFunc("POST /fill", s.fillBlanks)
+	s.mux.HandleFunc("POST /demo", s.startDemo)
+	s.mux.HandleFunc("POST /target/check", s.checkTarget)
 }
 
 // CreateExperiment validates and registers a run spec in-process, returning the
@@ -221,15 +208,21 @@ func (s *Server) routes() {
 // secret carries json:"-" and so would be stripped crossing the wire; keeping the
 // spec in-process preserves it. The error is a bad-request-class validation error.
 func (s *Server) CreateExperiment(spec RunSpec) (domain.ID, error) {
-	if err := spec.Validate(); err != nil {
-		return "", err
-	}
-	if len(spec.Workers) == 0 && len(s.defaultWorkers) > 0 {
+	// Only a fixed number of visitors can be spread over several machines.
+	if len(spec.Workers) == 0 && spec.Probe == nil && !spec.IsOpen() {
 		spec.Workers = append([]string(nil), s.defaultWorkers...)
 	}
+	// Validate what will really run, but keep the spec as it was asked for: with a
+	// step skipped in place, nobody could put it back later.
+	ready, err := spec.Ready()
+	if err != nil {
+		return "", err
+	}
+	if err := ready.Validate(); err != nil {
+		return "", err
+	}
 	// A closed run with no workers executes in-process and synthesizes its whole
-	// pool locally, so bound it — checked after default workers are applied, so a
-	// run that will distribute (the path built for huge pools) is exempt.
+	// pool locally, so bound it.
 	if len(spec.Workers) == 0 && !spec.IsOpen() && spec.PoolSize() > maxLocalPoolUsers {
 		return "", fmt.Errorf("api: closed pool of %d exceeds the in-process limit of %d; distribute across workers to run larger", spec.PoolSize(), maxLocalPoolUsers)
 	}
@@ -253,6 +246,56 @@ type guardError struct{ err error }
 func (e *guardError) Error() string { return e.err.Error() }
 func (e *guardError) Unwrap() error { return e.err }
 
+// busyError refuses a second run against a server that is being tested already. Both
+// would take the load of the other for the server's doing.
+type busyError struct {
+	run domain.ID // the one that is going on
+	error
+}
+
+func (e *busyError) Unwrap() error { return e.error }
+
+// testingLocked finds the run that is sending requests to the same server right now. The
+// caller holds s.mu.
+func (s *Server) testingLocked(target string) error {
+	for id, rs := range s.runs {
+		rs.mu.Lock()
+		same := sameServer(rs.exec.Target, target)
+		rs.mu.Unlock()
+		switch {
+		case !same || !rs.going():
+		case rs.live.sending():
+			return &busyError{id, domain.Tell(
+				"another run is testing this server already; two at a time would only measure each other",
+				"이 서버를 시험하는 실행이 이미 돌고 있어요. 둘이 겹치면 서로의 부하를 서버 탓으로 잘못 재요")}
+		default:
+			return &busyError{id, domain.Tell(
+				"another run is still deleting its test accounts from this server. Try again when it is done",
+				"앞선 실행이 이 서버에서 시험용 계정을 아직 지우고 있어요. 다 지운 다음에 다시 해 주세요")}
+		}
+	}
+	return nil
+}
+
+// sameServer reports whether two addresses lead to the same server, as far as their names
+// tell. This computer has several names.
+func sameServer(a, b string) bool { return serverOf(a) == serverOf(b) }
+
+func serverOf(address string) string {
+	u, err := url.Parse(address)
+	if err != nil {
+		return address
+	}
+	host, port := strings.ToLower(u.Hostname()), u.Port()
+	if ip := net.ParseIP(host); host == "localhost" || ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+		host = "localhost"
+	}
+	if port == "" {
+		port = map[string]string{"http": "80", "https": "443"}[strings.ToLower(u.Scheme)]
+	}
+	return net.JoinHostPort(host, port)
+}
+
 // StartRun launches the experiment identified by id and returns the new run id.
 // It is the Go-level entry point the HTTP run handler is built on, and the path
 // the in-process `tmula run` CLI uses so a spec carrying credential secrets never
@@ -264,6 +307,11 @@ func (s *Server) StartRun(id domain.ID) (domain.ID, error) {
 	s.mu.Unlock()
 	if !ok {
 		return "", fmt.Errorf("%w: %q", errExperimentNotFound, id)
+	}
+	asked := spec
+	spec, err := spec.Ready()
+	if err != nil {
+		return "", err
 	}
 
 	// Operator opt-in gate for the exec strategy: it runs an arbitrary local command per
@@ -288,35 +336,31 @@ func (s *Server) StartRun(id domain.ID) (domain.ID, error) {
 	}
 
 	runID := s.nextID("run")
+	_, after := spec.AroundTheJourney()
 	ctx, cancel := context.WithCancel(context.Background())
 	rs := &runState{
 		exec: domain.RunExecution{
 			ID: runID, ExperimentID: id, Mode: mode,
+			Name: spec.Experiment.Name, Target: domain.WithoutLogin(spec.TargetEnv.BaseURL),
 			Status: domain.RunRunning, StartedAt: s.now(),
 			Workers: len(spec.Workers),
 		},
 		collector: obs.NewCollector(),
+		live:      newLiveView(time.Now),
+		journey:   journeyOf(spec, spec.SignIn()),
+		tidies:    len(after) > 0,
 		guard:     guard,
 		cancel:    cancel,
 		done:      make(chan struct{}),
-		// Spec-derived setup notes (e.g. a credential pool shared across more users than
-		// it has entries), assembled before the run is registered so they need no lock.
-		staticNotes: startNotesFor(spec),
-	}
-	// Visualization opt-in: aggregate per-edge traffic (any scale) for the
-	// heatmap, and additionally buffer per-request events for the live-dot graph
-	// when the run is small enough.
-	if spec.Trace {
-		rs.heat = newHeatAgg(spec.Graph)
-		// The latency grid measures time from the run's real start, independent of
-		// the server's injected clock, so it buckets against the same wall clock the
-		// event sink stamps each request with.
-		rs.latency = newLatencyHeat(time.Now())
-		if traceSmallEnough(spec) {
-			rs.trace = newTraceBuf()
-		}
+		// Assembled before the run is registered, so they need no lock.
+		staticNotes: startNotesFor(asked, spec),
 	}
 	s.mu.Lock()
+	if err := s.testingLocked(spec.TargetEnv.BaseURL); err != nil {
+		s.mu.Unlock()
+		cancel()
+		return "", err
+	}
 	s.registerRunLocked(runID, rs)
 	s.enforceRunCapLocked(maxRetainedRuns)
 	s.mu.Unlock()
@@ -325,9 +369,3 @@ func (s *Server) StartRun(id domain.ID) (domain.ID, error) {
 
 	return runID, nil
 }
-
-// Report returns a finalized-or-live run's report and whether it was found. It is
-// the Go-level accessor the in-process CLI polls (the HTTP report handler shares
-// the same lookup), so an authenticated in-process run can be observed without a
-// JSON round-trip.
-func (s *Server) Report(id domain.ID) (Report, bool) { return s.reportFor(id) }

@@ -21,12 +21,6 @@ import (
 // column-per-field mapping. Credentials are never stored here (and domain types
 // already tag secrets json:"-"), so no auth material reaches the database.
 //
-// Metrics are high-frequency and append-only: they live in their own table keyed
-// by (run_id, ts) with a monotonic sequence for a stable total order. Producers
-// fan in through internal/pipeline and land here via AppendMetrics, which batches
-// many samples into one round-trip; Migrate additionally upgrades the metrics
-// table to a TimescaleDB hypertable when that extension is available.
-//
 // A *pgxpool.Pool backs the store; pgxpool is safe for concurrent use, so
 // PostgresStore is safe to share across goroutines without additional locking.
 //
@@ -97,20 +91,19 @@ CREATE TABLE IF NOT EXISTS run_stats (
     body   JSONB NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS metrics (
-    seq    BIGSERIAL PRIMARY KEY,
-    run_id TEXT        NOT NULL,
-    ts     TIMESTAMPTZ NOT NULL,
-    body   JSONB       NOT NULL
-);
-CREATE INDEX IF NOT EXISTS metrics_run_ts_idx ON metrics (run_id, ts, seq);
-
 CREATE TABLE IF NOT EXISTS findings (
     seq    BIGSERIAL PRIMARY KEY,
     run_id TEXT  NOT NULL,
     body   JSONB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS findings_run_idx ON findings (run_id, seq);
+
+CREATE TABLE IF NOT EXISTS run_docs (
+    run_id TEXT  NOT NULL,
+    name   TEXT  NOT NULL,
+    body   JSONB NOT NULL,
+    PRIMARY KEY (run_id, name)
+);
 `
 
 // Migrate creates the schema if it does not already exist. It is idempotent and
@@ -118,15 +111,6 @@ CREATE INDEX IF NOT EXISTS findings_run_idx ON findings (run_id, seq);
 func (s *PostgresStore) Migrate(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, schemaDDL); err != nil {
 		return fmt.Errorf("store: migrate: %w", err)
-	}
-	// Best-effort: when the TimescaleDB extension is present this upgrades the
-	// metrics table to a TSDB hypertable for time-partitioned, high-frequency
-	// writes. Plain Postgres lacks the function, so a failure is expected and
-	// ignored — the table works unchanged as a regular relation.
-	const hypertable = `SELECT create_hypertable('metrics', 'ts', if_not_exists => TRUE)`
-	if _, err := s.pool.Exec(ctx, hypertable); err != nil {
-		// Intentionally swallowed: missing extension or unsupported server.
-		_ = err
 	}
 	return nil
 }
@@ -203,6 +187,67 @@ func (s *PostgresStore) GetRun(id domain.ID) (domain.RunExecution, error) {
 	return r, nil
 }
 
+// ListRuns returns the latest runs, newest first.
+func (s *PostgresStore) ListRuns(limit int) ([]domain.RunExecution, error) {
+	// The cast matters: the bodies carry the UTC offset of whoever wrote them, and
+	// timestamps with different offsets do not sort as text.
+	const q = `SELECT body FROM runs ORDER BY (body->>'startedAt')::timestamptz DESC, id DESC LIMIT $1`
+	rows, err := s.pool.Query(s.ctx, q, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list runs: %w", err)
+	}
+	defer rows.Close()
+	out := make([]domain.RunExecution, 0, limit)
+	for rows.Next() {
+		var body []byte
+		if err := rows.Scan(&body); err != nil {
+			return nil, fmt.Errorf("store: list runs: %w", err)
+		}
+		var r domain.RunExecution
+		if err := json.Unmarshal(body, &r); err != nil {
+			return nil, fmt.Errorf("store: unmarshal a listed run: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list runs: %w", err)
+	}
+	return out, nil
+}
+
+// SaveDoc inserts or replaces a named document about a run.
+func (s *PostgresStore) SaveDoc(runID domain.ID, name string, doc any) error {
+	if runID == "" || name == "" {
+		return fmt.Errorf("store: a document needs a run id and a name")
+	}
+	body, err := json.Marshal(doc)
+	if err != nil {
+		return fmt.Errorf("store: marshal %s of run %q: %w", name, runID, err)
+	}
+	const q = `INSERT INTO run_docs (run_id, name, body) VALUES ($1, $2, $3)
+               ON CONFLICT (run_id, name) DO UPDATE SET body = EXCLUDED.body`
+	if _, err := s.pool.Exec(s.ctx, q, string(runID), name, body); err != nil {
+		return fmt.Errorf("store: save %s of run %q: %w", name, runID, err)
+	}
+	return nil
+}
+
+// Doc loads a named document about a run into out, or returns ErrNotFound.
+func (s *PostgresStore) Doc(runID domain.ID, name string, out any) error {
+	var body []byte
+	const q = `SELECT body FROM run_docs WHERE run_id = $1 AND name = $2`
+	if err := s.pool.QueryRow(s.ctx, q, string(runID), name).Scan(&body); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: %s of run %q", ErrNotFound, name, runID)
+		}
+		return fmt.Errorf("store: get %s of run %q: %w", name, runID, err)
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("store: unmarshal %s of run %q: %w", name, runID, err)
+	}
+	return nil
+}
+
 // SaveStats inserts or replaces the aggregate stats for a run, keyed by run id.
 func (s *PostgresStore) SaveStats(runID domain.ID, stats obs.Stats) error {
 	if runID == "" {
@@ -237,107 +282,6 @@ func (s *PostgresStore) Stats(runID domain.ID) (obs.Stats, error) {
 		return obs.Stats{}, fmt.Errorf("store: unmarshal stats for run %q: %w", runID, err)
 	}
 	return st, nil
-}
-
-// AppendMetric appends one metric sample to its run. Appends are independent
-// inserts so concurrent workers never contend on a shared row.
-func (s *PostgresStore) AppendMetric(m domain.MetricSample) error {
-	if m.RunID == "" {
-		return fmt.Errorf("store: metric runId is required")
-	}
-	body, err := json.Marshal(m)
-	if err != nil {
-		return fmt.Errorf("store: marshal metric for run %q: %w", m.RunID, err)
-	}
-	ctx := s.ctx
-	if _, err := s.pool.Exec(ctx, insertMetricQ, string(m.RunID), m.TS, body); err != nil {
-		return fmt.Errorf("store: append metric for run %q: %w", m.RunID, err)
-	}
-	return nil
-}
-
-// insertMetricQ is the single-row insert reused for both AppendMetric and each
-// queued statement of an AppendMetrics batch.
-const insertMetricQ = `INSERT INTO metrics (run_id, ts, body) VALUES ($1, $2, $3)`
-
-// AppendMetrics inserts a batch of samples with one network round-trip using
-// pgx.Batch. The batch is sent inside a transaction so the whole set commits
-// atomically — a failure on any row rolls back the rest, satisfying the
-// all-or-nothing contract. An empty batch is a no-op. Samples are validated and
-// marshalled up front so a bad sample never leaves a partial batch in flight.
-func (s *PostgresStore) AppendMetrics(ms []domain.MetricSample) error {
-	if len(ms) == 0 {
-		return nil
-	}
-	bodies := make([][]byte, len(ms))
-	for i := range ms {
-		if ms[i].RunID == "" {
-			return fmt.Errorf("store: metric[%d] runId is required", i)
-		}
-		body, err := json.Marshal(ms[i])
-		if err != nil {
-			return fmt.Errorf("store: marshal metric[%d] for run %q: %w", i, ms[i].RunID, err)
-		}
-		bodies[i] = body
-	}
-
-	ctx := s.ctx
-	batch := &pgx.Batch{}
-	for i := range ms {
-		batch.Queue(insertMetricQ, string(ms[i].RunID), ms[i].TS, bodies[i])
-	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("store: begin metrics batch: %w", err)
-	}
-	// Rollback is a no-op once the tx has committed.
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	br := tx.SendBatch(ctx, batch)
-	// Drain one result per queued insert; the first error fails the whole batch.
-	for i := 0; i < batch.Len(); i++ {
-		if _, err := br.Exec(); err != nil {
-			_ = br.Close()
-			return fmt.Errorf("store: append metric batch[%d] for run %q: %w", i, ms[i].RunID, err)
-		}
-	}
-	if err := br.Close(); err != nil {
-		return fmt.Errorf("store: close metrics batch: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("store: commit metrics batch: %w", err)
-	}
-	return nil
-}
-
-// Metrics returns the metric samples for a run ordered by timestamp then insertion
-// sequence. The slice is never nil; an unknown run yields an empty slice.
-func (s *PostgresStore) Metrics(runID domain.ID) ([]domain.MetricSample, error) {
-	ctx := s.ctx
-	const q = `SELECT body FROM metrics WHERE run_id = $1 ORDER BY ts, seq`
-	rows, err := s.pool.Query(ctx, q, string(runID))
-	if err != nil {
-		return nil, fmt.Errorf("store: query metrics for run %q: %w", runID, err)
-	}
-	defer rows.Close()
-
-	out := make([]domain.MetricSample, 0)
-	for rows.Next() {
-		var body []byte
-		if err := rows.Scan(&body); err != nil {
-			return nil, fmt.Errorf("store: scan metric for run %q: %w", runID, err)
-		}
-		var m domain.MetricSample
-		if err := json.Unmarshal(body, &m); err != nil {
-			return nil, fmt.Errorf("store: unmarshal metric for run %q: %w", runID, err)
-		}
-		out = append(out, m)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: read metrics for run %q: %w", runID, err)
-	}
-	return out, nil
 }
 
 // SaveFindings replaces the findings for a run. The delete and re-insert run in a

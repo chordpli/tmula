@@ -1,9 +1,11 @@
 package api
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -36,7 +38,7 @@ func TestShareLifecycle(t *testing.T) {
 	}
 	var share struct{ Token, URL, Scope string }
 	decode(t, sresp, &share)
-	if share.Token == "" || share.Scope != string(domain.RoleViewer) {
+	if share.Token == "" || share.Scope != "viewer" {
 		t.Fatalf("unexpected share payload %+v", share)
 	}
 
@@ -52,49 +54,70 @@ func TestShareLifecycle(t *testing.T) {
 	}
 }
 
-// TestSharedReportHidesInternalKillReason: a run that failed with an internal
-// killReason (carrying a worker address) must not leak that text through a share
-// token, while the operator report keeps the full detail. The masker redacts PII
-// by field name but not killReason, so the shared path scrubs it explicitly.
-func TestSharedReportHidesInternalKillReason(t *testing.T) {
-	const internalReason = `dial worker "10.0.0.5:7000": connection refused`
-
+// A result that is handed on, as a link or as a file, must not say what went wrong
+// inside of this installation; whoever runs it still has to see that.
+func TestResultsToHandOnHideTheInternalReason(t *testing.T) {
 	s := NewServer(load.NewRESTAdapter(time.Second))
-	now := time.Unix(2000, 0)
-	s.now = func() time.Time { return now }
 	s.runs["r1"] = &runState{
 		exec: domain.RunExecution{
-			ID: "r1", Status: domain.RunFailed, KillReason: internalReason,
+			ID: "r1", Status: domain.RunFailed, KillReason: `dial worker "10.0.0.5:7000": connection refused`,
 		},
 		collector: obs.NewCollector(),
 		done:      make(chan struct{}),
 	}
 	s.shareReg.add("tok", shareEntry{runID: "r1"}, maxRetainedShares)
 
-	// Shared path: the internal text must be gone.
-	shReq := httptest.NewRequest(http.MethodGet, "/reports/shared/tok", nil)
-	shRR := httptest.NewRecorder()
-	s.Handler().ServeHTTP(shRR, shReq)
-	if shRR.Code != http.StatusOK {
-		t.Fatalf("shared report = %d, want 200", shRR.Code)
+	for path, internal := range map[string]bool{
+		"/reports/shared/tok":  false,
+		"/runs/r1/report.html": false,
+		"/runs/r1/report":      true,
+	} {
+		rr := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://localhost"+path, nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s = %d, want 200", path, rr.Code)
+		}
+		body := rr.Body.String()
+		if strings.Contains(body, "10.0.0.5:7000") != internal || strings.Contains(body, publicKillReason) == internal {
+			t.Errorf("%s: names the worker = %v, want %v", path, !internal, internal)
+		}
 	}
-	shBody := shRR.Body.String()
-	if strings.Contains(shBody, "10.0.0.5") || strings.Contains(shBody, internalReason) {
-		t.Errorf("shared report leaks internal killReason: %s", shBody)
+}
+
+func TestSavedResult(t *testing.T) {
+	sut := sutOK()
+	defer sut.Close()
+	cp, closeCP := newCP(t)
+	defer closeCP()
+	runID := runOnce(t, cp.URL, sut.URL, 5)
+
+	resp, err := http.Get(cp.URL + "/runs/" + runID + "/report.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	page, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("%d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	// What the page shows is what the console would show.
+	_, rest, _ := strings.Cut(string(page), `id="tmula-report">`)
+	data, _, _ := strings.Cut(rest, "</script>")
+	var saved, live Report
+	if err := json.Unmarshal([]byte(data), &saved); err != nil {
+		t.Fatalf("the page carries no result: %v", err)
+	}
+	r, err := http.Get(cp.URL + "/runs/" + runID + "/report")
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode(t, r, &live)
+	if saved.Run.ID != domain.ID(runID) || saved.Stats.Total != 10 || !reflect.DeepEqual(saved, live) {
+		t.Errorf("saved %+v, live %+v", saved, live)
 	}
 
-	// Operator path: the full detail must remain.
-	opReq := httptest.NewRequest(http.MethodGet, "/runs/r1/report", nil)
-	opRR := httptest.NewRecorder()
-	s.Handler().ServeHTTP(opRR, opReq)
-	if opRR.Code != http.StatusOK {
-		t.Fatalf("operator report = %d, want 200", opRR.Code)
-	}
-	// The worker address survives JSON string escaping intact, so match on it
-	// rather than the whole reason (whose embedded quotes get escaped).
-	opBody, _ := io.ReadAll(opRR.Body)
-	if !strings.Contains(string(opBody), "10.0.0.5:7000") {
-		t.Errorf("operator report should keep full killReason, got: %s", opBody)
+	if missing, err := http.Get(cp.URL + "/runs/run-does-not-exist/report.html"); err != nil || missing.StatusCode != http.StatusNotFound {
+		t.Errorf("a run nobody knows: %v %v, want 404", missing.StatusCode, err)
 	}
 }
 
@@ -132,7 +155,7 @@ func TestShareExpiredReadDeletes(t *testing.T) {
 	s.shareReg.add("tok", shareEntry{runID: "r1", expiresAt: &exp}, maxRetainedShares)
 	now = now.Add(2 * time.Second) // past expiry
 
-	req := httptest.NewRequest(http.MethodGet, "/reports/shared/tok", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://localhost/reports/shared/tok", nil)
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusGone {
@@ -184,10 +207,30 @@ func TestShareExpired(t *testing.T) {
 
 	now = now.Add(2 * time.Second) // advance past expiry
 
-	req := httptest.NewRequest(http.MethodGet, "/reports/shared/tok", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://localhost/reports/shared/tok", nil)
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusGone {
 		t.Fatalf("expired share = %d, want 410", rr.Code)
 	}
+}
+
+// enforceCap, has and len look at the registry from outside.
+func (r *shareRegistry) enforceCap(cap int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.enforceCapLocked(cap)
+}
+
+func (r *shareRegistry) has(token string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.m[token]
+	return ok
+}
+
+func (r *shareRegistry) len() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.m)
 }
