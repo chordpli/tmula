@@ -544,7 +544,7 @@ jobs:
 ```
 
 The answer is on the page of the workflow and, with `pr-comment`, in the pull request. The job
-installs the latest release of tmula; `version: v0.1.0` keeps it at one.
+installs the latest release of tmula; `version` pins it to one, like `v0.1.0`.
 [action.yml](../action.yml) lists all inputs.
 
 `fail-on` says what fails the job: `findings`, any step that breaks or keeps failing; `new`,
